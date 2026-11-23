@@ -8,8 +8,13 @@ import vllm.envs as envs
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     TritonWarmupTensor,
 )
+from vllm.models.qwen4_exp.nvidia.ops.qsa import (
+    _maybe_dequant,
+    _needs_fp8_byte_arm,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.flashinfer import has_flashinfer_topk_varlen_gvr2
 from vllm.utils.math_utils import round_up
 
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
@@ -37,6 +42,7 @@ def _qsa_mqa_paged_uniform_kernel(
     BLOCK_N: tl.constexpr,
     TILES_PER_PROG: tl.constexpr,
     STAGES: tl.constexpr,
+    DEQUANT_K: tl.constexpr,
 ) -> None:
     NUM_COLUMNS: tl.constexpr = PAGE_TABLE_WIDTH * PAGE_SIZE
     DECODE_QUERY_LEN_PADDED: tl.constexpr = triton.next_power_of_2(DECODE_QUERY_LEN)
@@ -89,9 +95,11 @@ def _qsa_mqa_paged_uniform_kernel(
             + page_offset[:, None] * stride_cache_token
             + dims[None, :],
             mask=live[:, None] & (dims[None, :] < HEAD_DIM),
-            other=0.0,
+            other=0,
             eviction_policy="evict_first",
         )
+        if DEQUANT_K:
+            keys = _maybe_dequant(keys)
         scores = tl.dot(keys, query, out_dtype=tl.float32)
         scores = tl.where(valid_query[None, :], tl.maximum(scores, 0.0), 0.0)
         scores = tl.reshape(
@@ -132,6 +140,7 @@ def _qsa_mqa_paged_prefill_kernel(
     BLOCK_N: tl.constexpr,
     K_TILES: tl.constexpr,
     STAGES: tl.constexpr,
+    DEQUANT_K: tl.constexpr,
 ) -> None:
     num_columns = page_table_width * PAGE_SIZE
     NUM_HEADS_PADDED: tl.constexpr = triton.next_power_of_2(NUM_HEADS)
@@ -198,9 +207,11 @@ def _qsa_mqa_paged_prefill_kernel(
             + page_offset[:, None] * stride_cache_token
             + dims[None, :],
             mask=live[:, None] & (dims[None, :] < HEAD_DIM),
-            other=0.0,
+            other=0,
             eviction_policy="evict_first",
         )
+        if DEQUANT_K:
+            keys = _maybe_dequant(keys)
         # With an fp8 cache, SM90 lowers this dot to reduced-precision wgmma
         # accumulation; SM100 tcgen05 accumulates in fp32. The SM90 error
         # (~1e-4 relative) is far below the e4m3 quantization noise floor.
@@ -330,7 +341,11 @@ def warmup_qsa_mqa_paged_decode(
     if not profiles:
         return ()
 
-    k_cache_ptr = TritonWarmupTensor(k_cache.dtype, shape=tuple(k_cache.shape))
+    fp8_cache = k_cache.dtype == torch.float8_e4m3fn
+    dequant_k = fp8_cache and _needs_fp8_byte_arm()
+    k_ptr_dtype = torch.uint8 if dequant_k else k_cache.dtype
+    q_ptr_dtype = torch.float16 if dequant_k else k_cache.dtype
+    k_cache_ptr = TritonWarmupTensor(k_ptr_dtype, shape=tuple(k_cache.shape))
     page_table_ptr = TritonWarmupTensor(
         page_table.dtype,
         shape=(max_num_reqs, page_table_width),
@@ -340,7 +355,7 @@ def warmup_qsa_mqa_paged_decode(
     for decode_query_len, num_requests in profiles:
         num_rows = decode_query_len * num_requests
         q_ptr = TritonWarmupTensor(
-            k_cache.dtype,
+            q_ptr_dtype,
             shape=(num_rows, num_heads, head_dim),
         )
         logits_ptr = TritonWarmupTensor(
@@ -368,8 +383,9 @@ def warmup_qsa_mqa_paged_decode(
             BLOCK_N=_DECODE_BLOCK_N,
             TILES_PER_PROG=tiles_per_program,
             STAGES=2,
+            DEQUANT_K=dequant_k,
             # tuned on GB300
-            num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
+            num_warps=1 if fp8_cache else 2,
             grid=(
                 num_requests,
                 triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
@@ -403,7 +419,15 @@ def _prefill_logits(
     )
 
     # tuned on GB300
-    if k_cache.dtype == torch.float8_e4m3fn:
+    fp8_tuning = k_cache.dtype == torch.float8_e4m3fn
+    dequant_k = fp8_tuning and _needs_fp8_byte_arm()
+    if dequant_k:
+        # Below sm_89: raw uint8 storage + fp16 Q codes; the kernel dequants
+        # K tiles and dots in fp16 (exact products, fp32 accumulate). The
+        # byte decode yields x*2^-8 — fold 2^8 into Q (exact).
+        q = q.to(torch.float16) * 256.0
+        k_cache = k_cache.view(torch.uint8)
+    if fp8_tuning:
         TILE_R, STAGES, num_warps = 32, 2, 8
     else:
         TILE_R, STAGES, num_warps = 64, 2, 4
@@ -435,6 +459,7 @@ def _prefill_logits(
         BLOCK_N=BLOCK_N,
         K_TILES=K_TILES,
         STAGES=STAGES,
+        DEQUANT_K=dequant_k,
         num_warps=num_warps,
     )
     return logits
@@ -474,6 +499,116 @@ def expand_qsa_block_indices(
     )
 
 
+def qsa_prefill_logits_width(
+    max_seq_len: int, compress_ratio: int, max_columns: int
+) -> int:
+    """Compressed columns any prefill row can score, rounded up to 64 for
+    the top-k kernels' row alignment."""
+    width = round_up(triton.cdiv(max_seq_len, compress_ratio), 64)
+    return min(max(64, width), max_columns)
+
+
+# sparse_indexer_topk_backend values QSA supports; "auto" prefers gvr_2.
+QSA_TOPK_BACKENDS = ("auto", "flashinfer_gvr2", "cooperative", "persistent")
+
+
+def use_gvr2_topk(topk_backend: str, block_topk: int, width: int) -> bool:
+    """Whether _topk uses gvr_2. QSA logits are contiguous fp32, so only k
+    and the width can rule it out."""
+    if topk_backend not in ("auto", "flashinfer_gvr2"):
+        return False
+    supported = (
+        current_platform.is_device_capability_family(100)
+        and block_topk in (512, 1024, 2048)
+        and width % 4 == 0
+        and has_flashinfer_topk_varlen_gvr2()
+    )
+    if topk_backend == "flashinfer_gvr2" and not supported:
+        raise RuntimeError(
+            "sparse_indexer_topk_backend='flashinfer_gvr2' needs SM100, "
+            "FlashInfer gvr_2, k in (512, 1024, 2048) and a width divisible "
+            f"by 4; got k={block_topk}, width={width}"
+        )
+    return supported
+
+
+def warmup_gvr2_topk(
+    topk_backend: str,
+    block_topk: int,
+    decode_width: int,
+    max_decode_rows: int,
+    prefill_width: int,
+) -> None:
+    """Pre-compile gvr_2 for every serving geometry. Decode compiles per
+    exact width, prefill per pow2 width bucket, so prefill_width covers
+    every narrower chunk."""
+    from flashinfer.topk_varlen.kernels.gvr2_topk_host import (
+        warmup_prefill,
+        warmup_varlen,
+    )
+
+    if use_gvr2_topk(topk_backend, block_topk, decode_width):
+        warmup_varlen(
+            top_k=block_topk,
+            max_seq_len=decode_width,
+            num_rows_list=range(1, max_decode_rows + 1),
+            row_stride=decode_width,
+        )
+    if use_gvr2_topk(topk_backend, block_topk, prefill_width):
+        warmup_prefill(top_k=block_topk, max_cols=prefill_width)
+
+
+# Zero row_starts for the prefill kernel (QSA windows start at column 0).
+# Allocated at model init so serving only slices it.
+_gvr2_prefill_zero_starts: torch.Tensor | None = None
+
+
+def init_gvr2(max_num_tokens: int) -> None:
+    global _gvr2_prefill_zero_starts
+    if (
+        _gvr2_prefill_zero_starts is None
+        or _gvr2_prefill_zero_starts.numel() < max_num_tokens
+    ):
+        _gvr2_prefill_zero_starts = torch.zeros(
+            max_num_tokens, dtype=torch.int32, device="cuda"
+        )
+
+
+def _gvr2_topk(
+    logits: torch.Tensor,
+    visible_blocks: torch.Tensor,
+    block_topk: int,
+    block_indices: torch.Tensor,
+    prefill: bool,
+) -> None:
+    from flashinfer.topk_varlen.kernels.gvr2_topk_host import run_varlen
+
+    # One request per token (next_n=1); visible blocks are already in
+    # compressed units. max_seq_len=width avoids a host sync.
+    row_starts = None
+    if prefill:
+        # The windowed kernel compiles per pow2 width bucket, not per exact
+        # width, which suits varying chunk widths.
+        num_tokens = logits.shape[0]
+        assert (
+            _gvr2_prefill_zero_starts is not None
+            and _gvr2_prefill_zero_starts.numel() >= num_tokens
+        ), "call init_gvr2(max_num_batched_tokens) first"
+        row_starts = _gvr2_prefill_zero_starts[:num_tokens]
+    # -1-fills tokens shorter than block_topk itself.
+    run_varlen(
+        logits,
+        None,
+        visible_blocks,
+        block_indices,
+        next_n=1,
+        compress_ratio=1,
+        max_seq_len=logits.shape[1],
+        top_k=block_topk,
+        row_starts=row_starts,
+    )
+
+
 def _topk(
     logits: torch.Tensor,
     visible_blocks: torch.Tensor,
@@ -481,15 +616,24 @@ def _topk(
     compress_ratio: int,
     block_indices: torch.Tensor,
     topk_workspace: torch.Tensor,
+    topk_backend: str,
+    prefill: bool,
 ) -> None:
-    # similar dispatch logic as DeepSeek indexer
+    # gvr_2 where it can run, else the cooperative/persistent chain.
     block_topk = token_topk // compress_ratio
-    use_cooperative_topk = (
+    if use_gvr2_topk(topk_backend, block_topk, logits.shape[1]):
+        _gvr2_topk(logits, visible_blocks, block_topk, block_indices, prefill)
+        return
+    cooperative_supported = (
         logits.shape[0] <= 64
         and logits.stride(0) % 4 == 0
         and current_platform.has_device_capability(90)
         and not current_platform.is_device_capability_family(110)
         and not current_platform.is_device_capability_family(120)
+    )
+    # Explicit persistent forces it for decode; prefill keeps the chain.
+    use_cooperative_topk = cooperative_supported and (
+        prefill or topk_backend != "persistent"
     )
     topk_op = (
         torch.ops._C.cooperative_topk
@@ -515,6 +659,7 @@ def qsa_select_paged_decode(
     compress_ratio: int,
     decode_query_len: int,
     block_indices: torch.Tensor,
+    topk_backend: str = "auto",
 ) -> None:
     """Score and select compressed blocks for a request-major decode batch.
 
@@ -529,6 +674,7 @@ def qsa_select_paged_decode(
         compress_ratio: Number of logical tokens represented by a cache row.
         decode_query_len: Number of query tokens per request.
         block_indices: Compressed-index output buffer.
+        topk_backend: One of QSA_TOPK_BACKENDS.
 
     """
     assert token_topk % compress_ratio == 0
@@ -538,6 +684,17 @@ def qsa_select_paged_decode(
     num_requests = q.shape[0] // decode_query_len
     assert page_table.shape[0] == num_requests
     assert visible_blocks.shape == (q.shape[0],)
+
+    dequant_k = k_cache.dtype == torch.float8_e4m3fn and _needs_fp8_byte_arm()
+    fp8_tuning = k_cache.dtype == torch.float8_e4m3fn
+    if dequant_k:
+        # Below sm_89: raw uint8 storage + fp16 Q codes (e4m3->fp16 exact);
+        # the kernel dequants K tiles and dots in fp16 — numerically identical
+        # to the native fp8 dot (exact products, fp32 accumulate). The byte
+        # decode yields x*2^-8, so fold 2^8 into Q (exact: power of two), the
+        # same trick as the sparse-attention reader's scale fold.
+        q = q.to(torch.float16) * 256.0
+        k_cache = k_cache.view(torch.uint8)
 
     columns = page_table.shape[1] * k_cache.shape[1]
     logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
@@ -564,8 +721,9 @@ def qsa_select_paged_decode(
         BLOCK_N=_DECODE_BLOCK_N,
         TILES_PER_PROG=tiles_per_program,
         STAGES=2,
+        DEQUANT_K=dequant_k,
         # tuned on GB300
-        num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
+        num_warps=1 if fp8_tuning else 2,
     )
     _topk(
         logits,
@@ -574,6 +732,8 @@ def qsa_select_paged_decode(
         compress_ratio,
         block_indices,
         torch.empty((_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device),
+        topk_backend,
+        prefill=False,
     )
 
 
@@ -588,6 +748,7 @@ def qsa_select_paged_prefill(
     max_query_len: int,
     block_indices: torch.Tensor,
     max_seq_len: int,
+    topk_backend: str = "auto",
 ) -> None:
     """Score and select compressed prefill blocks in bounded chunks.
 
@@ -604,17 +765,16 @@ def qsa_select_paged_prefill(
         max_query_len: Maximum number of query tokens in one request.
         block_indices: Compressed-index output buffer.
         max_seq_len: Longest context length in the batch this step.
+        topk_backend: One of QSA_TOPK_BACKENDS.
 
     """
     assert token_topk % compress_ratio == 0
     assert block_indices.shape == (q.shape[0], token_topk // compress_ratio)
     assert q.dtype == k_cache.dtype, "Q and the compressed K cache must match"
     rows = q.shape[0]
-    # No row scores beyond cdiv(max_seq_len, compress_ratio) compressed
-    # columns. Round up to 64 to keep the logits row stride
-    # cooperative_topk-compatible.
-    logits_width = round_up(triton.cdiv(max_seq_len, compress_ratio), 64)
-    logits_width = min(max(64, logits_width), page_table.shape[1] * k_cache.shape[1])
+    logits_width = qsa_prefill_logits_width(
+        max_seq_len, compress_ratio, page_table.shape[1] * k_cache.shape[1]
+    )
 
     # chunk the inputs to keep temp logits below VLLM_SPARSE_INDEXER_MAX_LOGITS_MB
     # always allocate the worst case to avoid memory fragmentation.
@@ -650,6 +810,8 @@ def qsa_select_paged_prefill(
             compress_ratio,
             block_indices[query_slice],
             topk_workspace,
+            topk_backend,
+            prefill=True,
         )
 
 

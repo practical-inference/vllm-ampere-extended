@@ -11,6 +11,7 @@ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
 from vllm import envs
 from vllm.config import VllmConfig
+from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import get_pp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
@@ -55,6 +56,13 @@ from vllm.model_executor.models.qwen3_vl import (
     Qwen3VLMultiModalProcessor,
     Qwen3VLProcessingInfo,
 )
+import vllm.envs as envs
+from vllm.logger import init_logger
+from vllm.utils.torch_utils import (
+    get_accelerator_view_from_cpu_tensor,
+)
+
+logger = init_logger(__name__)
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     PPMissingLayer,
@@ -84,6 +92,7 @@ from vllm.v1.kv_cache_interface import MambaSpec
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
 from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
+from .mega_moe import Qwen4ExpMegaMoeBlock
 from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
@@ -165,6 +174,38 @@ _EXTRA_WEIGHTS_MAPPER = WeightsMapper(
         "ple.value_proj": ("ple.kv_proj", 1),
     }
 )
+
+
+def _offload_embedding_to_uva(embedding: nn.Module, tied: bool) -> None:
+    """VLLM_EMBED_UVA=1: keep the token embedding in pinned host RAM.
+
+    The table is read through a CUDA UVA view, so a decode step pulls one row
+    per request over PCIe and the freed VRAM goes to the KV pool. Skipped for
+    tied embeddings, whose lm_head would read the whole table from host RAM
+    every step. Handles both quantized (weight_packed) and plain weights.
+    """
+    if not envs.VLLM_EMBED_UVA:
+        return
+    if tied:
+        logger.info_once(
+            "VLLM_EMBED_UVA=1 but the embedding is tied to lm_head; "
+            "leaving it in VRAM."
+        )
+        return
+    weight = getattr(embedding, "weight_packed", None)
+    if weight is None:
+        weight = getattr(embedding, "weight", None)
+    if weight is None:
+        logger.warning_once("VLLM_EMBED_UVA=1 but no embedding weight found.")
+        return
+    if getattr(weight, "_vllm_is_uva_offloaded", False):
+        return
+
+    cpu_weight = weight.data.to("cpu").pin_memory()
+    weight.data = get_accelerator_view_from_cpu_tensor(cpu_weight)
+    weight._vllm_is_uva_offloaded = True
+
+    torch.accelerator.empty_cache()
 
 
 class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
@@ -263,11 +304,15 @@ class Qwen4ExpDecoderLayer(nn.Module):
         else:
             raise ValueError(f"Invalid layer_type {layer_type}")
 
-        self.mlp = Qwen4ExpSparseMoeBlock(
-            vllm_config=vllm_config,
-            prefix=f"{prefix}.mlp",
-            reduce_results=not self.use_hc_sequence_parallel,
-        )
+        self.mlp: Qwen4ExpSparseMoeBlock | Qwen4ExpMegaMoeBlock
+        if vllm_config.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS:
+            self.mlp = Qwen4ExpMegaMoeBlock(vllm_config, prefix=f"{prefix}.mlp")
+        else:
+            self.mlp = Qwen4ExpSparseMoeBlock(
+                vllm_config=vllm_config,
+                prefix=f"{prefix}.mlp",
+                reduce_results=not self.use_hc_sequence_parallel,
+            )
 
         hc_config = HyperConnectionConfig(
             hc_count=config.hc_count,
@@ -371,7 +416,7 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
         example_moe = None
         for layer in layers:
             if isinstance(layer, Qwen4ExpDecoderLayer) and isinstance(
-                layer.mlp, Qwen4ExpSparseMoeBlock
+                layer.mlp, (Qwen4ExpSparseMoeBlock, Qwen4ExpMegaMoeBlock)
             ):
                 example_moe = layer.mlp
                 self.moe_mlp_layers.append(layer.mlp)
@@ -706,6 +751,10 @@ class Qwen4ExpModel(nn.Module):
             weights,
             mapper=mapper,
         )
+        _offload_embedding_to_uva(
+            self.embed_tokens,
+            getattr(self.config, "tie_word_embeddings", False),
+        )
         return loaded
 
 
@@ -1008,7 +1057,7 @@ class Qwen4ExpForConditionalGeneration(
             self.video_pruning_rate = 0.0
             self._tokenizer = None
             self.visual = StageMissingLayer("vision_tower")
-            self._tower_model_names = []
+            self._tower_model_names = ()
         else:
             self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
             self._init_video_pruning(multimodal_config)

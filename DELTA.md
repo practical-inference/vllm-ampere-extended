@@ -1,29 +1,65 @@
 <!-- markdownlint-disable MD060 -->
 # Delta vs upstream vLLM
 
-`main` = upstream `main` (nightly merge) + the commits below: 41 source commits (61 files changed, 4359 insertions(+), 335 deletions(-)).
+`main` = upstream `main` (nightly merge) + the commits below: 76 source commits (76 files changed, 5927 insertions(+), 413 deletions(-)).
 
-Diff base: upstream commit `15166efabb` — the tip this tree last merged from origin. Reproduce at this commit with:
-`git log --no-merges 15166efabb..59ce878a6e -- vllm/ csrc/` and `git diff --stat 15166efabb..59ce878a6e -- vllm/ csrc/`.
+Diff base: upstream commit `0e3c8dbdae` — the tip this tree last merged from origin. Reproduce at this commit with:
+`git log --no-merges 0e3c8dbdae..efe1c58daa -- vllm/ csrc/` and `git diff --stat 0e3c8dbdae..efe1c58daa -- vllm/ csrc/`.
 
 Areas upstream does not ship for this hardware are what this distribution exists to carry; general fixes are contributed upstream first (see README). Regenerated automatically by the nightly integrate.
 
 | Area | Commits |
 |---|---|
-| general fixes | 16 |
-| spec-decode fixes | 11 |
-| sparse attention (TRITON_MLA_SPARSE) | 4 |
-| model bring-up (GLM5Next / Qwen4Exp / DSV41) | 4 |
-| KV-cache / offload fixes | 2 |
-| fork delta (squash: spec-decode fixes + KV-cache / offload fixes) | 1 |
+| general fixes | 32 |
+| spec-decode fixes | 15 |
+| model bring-up (GLM5Next / Qwen4Exp / DSV41) | 10 |
+| sparse attention (TRITON_MLA_SPARSE) | 7 |
+| KV-cache / offload fixes | 5 |
+| fork delta (squash: spec-decode fixes + KV-cache / offload fixes) | 3 |
+| fork delta (squash: sparse attention (TRITON_MLA_SPARSE) + model bring-up (GLM5Next / Qwen4Exp / DSV41) + spec-decode fixes + KV-cache / offload fixes) | 1 |
 | fork delta (squash: sparse attention (TRITON_MLA_SPARSE) + KV-cache / offload fixes) | 1 |
 | fork delta (squash: sparse attention (TRITON_MLA_SPARSE) + spec-decode fixes) | 1 |
 | fork delta (squash: sparse attention (TRITON_MLA_SPARSE) + SM80 / pre-SM89 fp8 fallbacks + model bring-up (GLM5Next / Qwen4Exp / DSV41) + spec-decode fixes + KV-cache / offload fixes) | 1 |
 
 <details><summary>Full commit list</summary>
 
+- [Core] Migrate fork K0 routing onto upstream enable_prefix_caching (a89b66ec3a)
+- [Bugfix][Parser] GLM-4.7: leak unclosed tool-region text to content instead of swallowing the turn (ddbfd295d6)
+- [fix] glm5next: resolve KDA f_b_proj quant lookup under nested forget_gate path (2ba07b6635)
+- [fix] glm5next: fused in_proj_qkvbfg_a ignore-expansion names shard 4 forget_gate.f_a_proj (69d1b659e3)
+- fix(v1) fork: repair merge drift — pip-compile entries + SW_E4M3 chain + valve dupes (89cbb64c56)
+- [Core] Fix mypy static-gate drift in video chunker returns (92f71ba38a)
+- [core] mm: micro-batch video encoder forwards to bound the KV transient (38d85fcfa2)
+- [core] qsa: sm_80 fp8-indexer arm — uint8 storage + software e4m3 dequant (145978c011)
+- config: wire the draft rope propagation in SpeculativeConfig.__post_init__ (708c44bb71)
+- fix: demand recording must not sit under the K0 diagnostics guard (31bc038e67)
+- fix: torch.accelerator APIs in fork-delta worker/model code (785ec31b15)
+- fix: port fork test/offloader call sites onto the upstream kv-cache interface rename (7894bf8633)
+- feat(v1) fork: guarded admission — max_new_admissions_per_step caps waiting->RUNNING admissions, flattening defer->burst->storm group admission; None default inert (1588ddc3e6)
+- fix(v1) fork: route OOM history arm to new torch impl (enabled='all'), bool enabled hit the legacy path that rejects context kwarg and killed all workers (4aecdb8693)
+- fix(v1) fork: env-gated OOM snapshot tooling with python-stack frames + GLM allocator-lever window prep (ada6d48424)
+- fix(v1) fork: restore the copy-event wait + the MAMBA env registrations on main (3fc4021c63)
+- fix(v1): keep spec-decode draft padding out of input_ids under async scheduling (3bea39ad2b)
+- fix(v1) fork: restore the copy-event wait + the MAMBA env registrations on main (1519c55404)
+- fix: restore the fused-mqa-topk prefill path in the glm5next kpool indexer (4bbf9a18dd)
+- fix(v1): keep spec-decode draft padding out of input_ids under async scheduling (c27c4f4b30)
+- ci: fix the red pr-check workflow (pre-commit hooks + stale tests) (b460b0e7fa)
+- feat: token-embedding UVA offload for Qwen4Exp (VLLM_EMBED_UVA=1) (4dc2d4dbd4)
+- fix: warm the compile cache before the pinned-path memory profile (5647cb9445)
+- ci: fix verify-tag provenance parser for the new wheel version format + lint the merged tree (767978ed36)
+- feat: vision tower CPU offload via UVAOffloader bulk-copy (VLLM_VISION_CPU_OFFLOAD_GB) (eb067aa792)
+- worker: profile transient + cudagraph claims in the pinned-KV path (4de178aa35)
+- bench: memprofile via allocator history (torch.profiler inert under graph capture) (3933a8d246)
+- bench: memprofile filter on device_memory_usage + empty-table diagnostic (111f6fb1d3)
+- bench: env-gated per-op device-memory attribution for forward bench (VLLM_BENCH_MEMPROFILE) (2a6b776fd8)
+- bench: emit per-case peak-memory in forward bench output-json (local measurement tool) (9c185b8a81)
+- feat(sched): KV valve demand trigger — pool-size-insensitive arming (a61560efe6)
+- feat(sched): KV valve demand trigger — pool-size-insensitive arming (3698f05c93)
+- fix(sched): KV valve arms only when requests are waiting (d130dcef04)
+- fix(sched): key dynamic-SD tier on the running batch, not per-step scheduled count (9d8ce24a64)
 - correction: f3e27e6ef2 'whitespace only' claim false — remove resurrected dead single_group_spec (d2c1a7fde9)
 - fix: sparse-indexer SM80 fallback validation fixes (781 passed on SM80) (22714165ba)
+- [Feature][Hybrid] K0 spec-window slot release for hybrid mamba models (b51baae430)
 - fix: align MTP draft QSA geometry with the shared top-k buffer (ef7d022c42)
 - fix: drop upstream's duplicate process_weights_after_loading in qsa.py (d0a2f67817)
 - [Bugfix][Frontend] Thread excludes/max_whitespace_cnt into every or-branch leaf (9c2a2bd005)

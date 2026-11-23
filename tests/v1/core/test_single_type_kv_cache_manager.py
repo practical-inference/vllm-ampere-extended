@@ -6,6 +6,7 @@ import random
 import pytest
 import torch
 
+from tests.v1.core.utils import new_kv_cache_group
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
@@ -19,18 +20,15 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     CircularBufferManager,
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
     RSWAManager,
     SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
-    ChunkedLocalAttentionSpec,
-    CircularBufferSpec,
-    FullAttentionSpec,
+    AttentionSpec,
     MambaSpec,
-    RSWASpec,
-    SlidingWindowSpec,
 )
 from vllm.v1.request import Request
 
@@ -39,7 +37,7 @@ pytestmark = pytest.mark.cpu_test
 
 def test_external_computed_blocks_do_not_corrupt_free_pool():
     block_size = 4
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=block_size,
         num_kv_heads=1,
         head_size=1,
@@ -51,7 +49,7 @@ def test_external_computed_blocks_do_not_corrupt_free_pool():
         hash_block_size=block_size,
     )
     manager = FullAttentionManager(
-        spec,
+        new_kv_cache_group(["layer"], spec),
         block_pool=block_pool,
         enable_caching=False,
         kv_cache_group_id=0,
@@ -79,16 +77,14 @@ def test_external_computed_blocks_do_not_corrupt_free_pool():
 
 
 def test_mamba_speculative_block_relocation_requires_exclusive_ownership():
-    spec = MambaSpec(
-        block_size=4,
-        shapes=((1, 1),),
-        dtypes=(torch.float32,),
-        mamba_cache_mode="align",
+    spec = MambaManager.layer_config(
+        MambaSpec(block_size=4, shapes=((1, 1),), dtypes=(torch.float32,)),
+        enable_prefix_caching=True,
         num_speculative_blocks=1,
     )
     block_pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=4)
     manager = MambaManager(
-        spec,
+        new_kv_cache_group(["layer"], spec),
         block_pool=block_pool,
         enable_caching=True,
         kv_cache_group_id=0,
@@ -108,18 +104,271 @@ def test_mamba_speculative_block_relocation_requires_exclusive_ownership():
         manager._relocate_speculative_block([pinned_block], 0)
 
 
-def test_mamba_retirement_crosses_null_gaps():
-    spec = MambaSpec(
-        block_size=4,
-        shapes=((1, 1),),
-        dtypes=(torch.float32,),
-        mamba_cache_mode="align",
+def _align_manager(
+    num_spec_blocks: int = 2,
+    num_gpu_blocks: int = 16,
+    enable_prefix_caching: bool = True,
+) -> tuple[MambaManager, BlockPool]:
+    spec = MambaManager.layer_config(
+        MambaSpec(block_size=4, shapes=((1, 1),), dtypes=(torch.float32,)),
+        enable_prefix_caching=enable_prefix_caching,
+        num_speculative_blocks=num_spec_blocks,
     )
-    pool = BlockPool(num_gpu_blocks=8, enable_caching=False, hash_block_size=4)
+    pool = BlockPool(
+        num_gpu_blocks=num_gpu_blocks, enable_caching=False, hash_block_size=4
+    )
     manager = MambaManager(
-        spec,
+        new_kv_cache_group(["layer"], spec),
         block_pool=pool,
         enable_caching=False,
+        kv_cache_group_id=0,
+        scheduler_block_size=4,
+    )
+    return manager, pool
+
+
+def test_mamba_tier0_admission_reserves_window_as_nulls():
+    """A request priced down to the K=0 tier at admission gets its
+    speculative window as null row slots (no pool blocks): the row keeps
+    the standard layout — skip nulls, committed, window — so the state
+    indexing formula holds from birth and the promotion refills the
+    window."""
+    manager, pool = _align_manager()
+    assert manager.mark_spec_admission_tier0("r") is True
+    assert manager.is_spec_released("r")
+    free_before = pool.get_num_free_blocks()
+
+    blocks = manager.allocate_new_blocks("r", num_tokens=8, num_tokens_main_model=8)
+    row = manager.req_to_blocks["r"]
+    assert row == blocks
+    assert row[0] is pool.null_block
+    assert row[1].ref_cnt == 1
+    assert row[2:] == [pool.null_block, pool.null_block]
+    assert pool.get_num_free_blocks() == free_before - 1
+    assert "r" in manager._allocated_block_reqs
+
+
+def test_mamba_priced_admission_mark_guards():
+    """Only a fresh waiting request under a spec-decode align pool can be
+    priced down: the mark refuses pools without a speculative window,
+    non-align modes, and requests that already hold blocks."""
+    no_window, _ = _align_manager(num_spec_blocks=0)
+    assert no_window.mark_spec_admission_tier0("r") is False
+
+    non_align, _ = _align_manager(enable_prefix_caching=False)
+    assert non_align.mark_spec_admission_tier0("r") is False
+
+    manager, pool = _align_manager()
+    assert manager.mark_spec_admission_tier0("r") is True
+    free_before = pool.get_num_free_blocks()
+    manager.allocate_new_blocks("r", num_tokens=8, num_tokens_main_model=8)
+    assert manager.spec_admission_priceable("r") is False
+    assert manager.is_spec_released("r")
+    assert pool.get_num_free_blocks() == free_before - 1
+
+
+def test_mamba_pinned_row_growth_fills_window_nulls():
+    """Decoding advances the state boundary into the pinned window: the
+    null positions must be refilled in place (the state chain needs real
+    blocks there) while the row keeps growing one slot per boundary
+    crossing."""
+    manager, pool = _align_manager()
+    assert manager.mark_spec_admission_tier0("r") is True
+    manager.allocate_new_blocks("r", num_tokens=8, num_tokens_main_model=8)
+    free_after_admission = pool.get_num_free_blocks()
+
+    manager.allocate_new_blocks("r", num_tokens=12, num_tokens_main_model=12)
+    row = manager.req_to_blocks["r"]
+    assert len(row) == 5
+    assert row[2].ref_cnt == 1 and row[3].ref_cnt == 1 and row[4].ref_cnt == 1
+    assert manager.take_spec_row_rebuilds() == {"r"}
+    assert pool.get_num_free_blocks() == free_after_admission - 3
+
+    manager.allocate_new_blocks("r", num_tokens=16, num_tokens_main_model=16)
+    row = manager.req_to_blocks["r"]
+    assert len(row) == 6
+    assert all(block.ref_cnt == 1 for block in row[1:])
+    assert manager.take_spec_row_rebuilds() == set()
+    assert pool.get_num_free_blocks() == free_after_admission - 4
+
+
+def test_mamba_pinned_row_growth_survives_multi_block_advance():
+    """A chunked prefill can advance the state boundary by several blocks
+    in ONE step (a long prompt across max-batched-token chunks). A
+    normal row absorbs the advance free via window relocation; a pinned
+    row has no scratch to relocate, so its row-length growth is explicit
+    — the per-step bound must budget the same window's worth or the row
+    accounting assert fires."""
+    manager, pool = _align_manager()
+    assert manager.mark_spec_admission_tier0("r") is True
+    manager.allocate_new_blocks("r", num_tokens=8, num_tokens_main_model=8)
+    row = manager.req_to_blocks["r"]
+    assert len(row) == 4
+    free_after_admission = pool.get_num_free_blocks()
+
+    # One step advances the boundary from cdiv(8,4)=2 to cdiv(20,4)=5
+    # blocks: num_new=3 against a chain bound of 1 — legal only because
+    # the pinned row budgets the window's worth.
+    manager.allocate_new_blocks("r", num_tokens=20, num_tokens_main_model=20)
+    row = manager.req_to_blocks["r"]
+    # The advance jumped past the swallowed window nulls (live_start
+    # lands beyond the row): they stay null as unexported checkpoint
+    # slots, the running-state slot and the new tail append physical —
+    # pure append, no in-place refill, no runner rebuild.
+    assert [b.is_null for b in row] == [True, False, True, True, False, False, False]
+    assert manager.take_spec_row_rebuilds() == set()
+    assert pool.get_num_free_blocks() == free_after_admission - 3
+
+    # The next single-block advance keeps the row accounting: the chain
+    # grows one slot and the swallowed window nulls stay unexported.
+    manager.allocate_new_blocks("r", num_tokens=24, num_tokens_main_model=24)
+    row = manager.req_to_blocks["r"]
+    assert len(row) == 8
+    assert [b.is_null for b in row] == [
+        True,
+        False,
+        True,
+        True,
+        False,
+        False,
+        False,
+        False,
+    ]
+    assert manager.take_spec_row_rebuilds() == set()
+    assert pool.get_num_free_blocks() == free_after_admission - 4
+
+
+def test_mamba_promotion_reallocates_fresh_blocks():
+    """The priced promotion refills the pinned window's null positions
+    with fresh hedge blocks: they are empty allocations, not computed
+    data, so no replay is needed and the allocate path counts the row as
+    a normal full-window row afterwards."""
+    manager, pool = _align_manager()
+    assert manager.mark_spec_admission_tier0("r") is True
+    manager.allocate_new_blocks("r", num_tokens=8, num_tokens_main_model=8)
+    row = manager.req_to_blocks["r"]
+    assert row[2:] == [pool.null_block, pool.null_block]
+    free_pinned = pool.get_num_free_blocks()
+
+    assert manager.promote_spec_blocks("r") is True
+    fresh = row[2:]
+    assert len(fresh) == 2
+    assert all(block.ref_cnt == 1 for block in fresh)
+    assert pool.get_num_free_blocks() == free_pinned - 2
+    assert not manager.is_spec_released("r")
+    assert manager.take_spec_row_rebuilds() == {"r"}
+    assert manager.promote_spec_blocks("r") is False
+
+    assert (
+        manager.get_num_blocks_to_allocate(
+            request_id="r",
+            num_tokens=8,
+            new_computed_blocks=[],
+            total_computed_tokens=8,
+            num_local_computed_tokens=8,
+            num_tokens_main_model=8,
+        )
+        == 0
+    )
+
+
+def test_mamba_promotion_prices_against_free_blocks():
+    """The promotion is priced: it refills only when the pool fits the
+    window (plus the reserve); a refused promotion leaves the row and
+    the pin untouched."""
+    manager, pool = _align_manager(num_gpu_blocks=8)
+    assert manager.mark_spec_admission_tier0("r") is True
+    manager.allocate_new_blocks("r", num_tokens=8, num_tokens_main_model=8)
+    free_pinned = pool.get_num_free_blocks()
+    row = list(manager.req_to_blocks["r"])
+
+    assert manager.promote_spec_blocks("r", reserve=free_pinned - 1) is False
+    assert manager.req_to_blocks["r"] == row
+    assert manager.is_spec_released("r")
+    assert pool.get_num_free_blocks() == free_pinned
+
+    assert manager.promote_spec_blocks("r", reserve=free_pinned - 2) is True
+    assert all(block.ref_cnt == 1 for block in manager.req_to_blocks["r"][2:])
+    assert not manager.is_spec_released("r")
+
+
+def test_mamba_promotion_never_replaces_committed_tail():
+    """A row whose window positions are committed blocks (the boundary
+    consumed them) has nothing to refill: the promotion must touch
+    nothing and just clear the stale pin — a blind tail replacement
+    would destroy committed state and leave the request unmarked with
+    no hedge."""
+    manager, pool = _align_manager()
+    committed = pool.get_new_blocks(3)
+    manager.req_to_blocks["r"] = list(committed)
+    manager._allocated_block_reqs.add("r")
+    manager._spec_released.add("r")
+    free_before = pool.get_num_free_blocks()
+
+    assert manager.promote_spec_blocks("r") is False
+    assert manager.req_to_blocks["r"] == committed
+    assert pool.get_num_free_blocks() == free_before
+    assert not manager.is_spec_released("r")
+
+
+def test_mamba_promotion_keeps_pin_when_row_missing():
+    """The admission mark pins row-less requests at the K=0 tier. The
+    promotion must not clear that pin before hedge blocks are actually
+    placed — an unpinned hedge-less row walks the relocation loop off
+    the end of the row."""
+    manager, _ = _align_manager()
+    assert manager.mark_spec_admission_tier0("r") is True
+    assert manager.is_spec_released("r")
+
+    assert manager.promote_spec_blocks("r") is False
+    assert manager.is_spec_released("r")
+
+
+def test_mamba_pin_cleared_on_free():
+    """The pin dies with the row: a freed request must not leave its
+    K=0 mark behind, or a later admission would silently inherit the
+    tier-0 window substitution."""
+    manager, _ = _align_manager()
+    assert manager.mark_spec_admission_tier0("r") is True
+    manager.allocate_new_blocks("r", num_tokens=8, num_tokens_main_model=8)
+    assert manager.is_spec_released("r")
+
+    manager.free("r")
+    assert not manager.is_spec_released("r")
+
+
+def test_mamba_k0_crossing_release_swaps_window_for_nulls():
+    """At the K=0 crossing a running row's real window is an idle hedge:
+    the release frees it into null positions (the born-null row shape),
+    joins the pin set, and the priced promotion refills fresh blocks
+    without replay."""
+    manager, pool = _align_manager()
+    manager.allocate_new_blocks("r", num_tokens=8, num_tokens_main_model=8)
+    assert manager.req_to_blocks["r"][-2:] != [pool.null_block, pool.null_block]
+    free_before = pool.get_num_free_blocks()
+
+    assert manager.release_spec_blocks("r") is True
+    assert manager.req_to_blocks["r"][-2:] == [pool.null_block, pool.null_block]
+    assert pool.get_num_free_blocks() == free_before + 2
+    assert manager.is_spec_released("r")
+    assert manager.take_spec_row_rebuilds() == {"r"}
+    assert manager.release_spec_blocks("r") is False
+
+    assert manager.promote_spec_blocks("r") is True
+    assert all(block.ref_cnt == 1 for block in manager.req_to_blocks["r"][-2:])
+    assert not manager.is_spec_released("r")
+
+
+def test_mamba_retirement_crosses_null_gaps():
+    spec = MambaManager.layer_config(
+        MambaSpec(block_size=4, shapes=((1, 1),), dtypes=(torch.float32,)),
+        enable_prefix_caching=True,
+    )
+    pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=4)
+    manager = MambaManager(
+        new_kv_cache_group(["layer"], spec),
+        block_pool=pool,
+        enable_caching=True,
         kv_cache_group_id=0,
         scheduler_block_size=4,
     )
@@ -149,16 +398,14 @@ def test_mamba_retirement_crosses_null_gaps():
 @pytest.mark.parametrize("block_size", [3584, 4608])
 @pytest.mark.parametrize("in_flight_chunks", [0, 1, 2])
 def test_mamba_retirement_bounds_prefill_states(block_size, in_flight_chunks):
-    spec = MambaSpec(
-        block_size=block_size,
-        shapes=((1, 1),),
-        dtypes=(torch.float32,),
-        mamba_cache_mode="align",
+    spec = MambaManager.layer_config(
+        MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)),
+        enable_prefix_caching=True,
         num_speculative_blocks=5,
     )
     pool = BlockPool(num_gpu_blocks=1000, enable_caching=True, hash_block_size=256)
     manager = MambaManager(
-        spec,
+        new_kv_cache_group(["layer"], spec),
         block_pool=pool,
         enable_caching=True,
         kv_cache_group_id=0,
@@ -191,11 +438,9 @@ def test_mamba_checkpoint_admission_matches_allocation(
     block_size, num_speculative_blocks, prompt_tokens
 ):
     """Checkpoint admission must match the subsequent physical allocation."""
-    spec = MambaSpec(
-        block_size=block_size,
-        shapes=((1, 1),),
-        dtypes=(torch.float32,),
-        mamba_cache_mode="align",
+    spec = MambaManager.layer_config(
+        MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)),
+        enable_prefix_caching=True,
         num_speculative_blocks=num_speculative_blocks,
         num_prefill_checkpoint_blocks=1,
         prefill_checkpoint_alignment=64,
@@ -206,7 +451,7 @@ def test_mamba_checkpoint_admission_matches_allocation(
         hash_block_size=128,
     )
     manager = MambaManager(
-        spec,
+        new_kv_cache_group(["layer"], spec),
         block_pool=pool,
         enable_caching=True,
         kv_cache_group_id=0,
@@ -250,25 +495,21 @@ def test_mamba_checkpoint_hash_maps_only_to_checkpoint_block(
     """A checkpoint step must not leave a never-written speculative block
     cached."""
     block_size = 128
-    spec = MambaSpec(
-        block_size=block_size,
-        shapes=((1, 1),),
-        dtypes=(torch.float32,),
-        mamba_cache_mode="align",
+    spec = MambaManager.layer_config(
+        MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)),
+        enable_prefix_caching=True,
         num_speculative_blocks=num_speculative_blocks,
         num_prefill_checkpoint_blocks=1,
         prefill_checkpoint_alignment=16,
     )
     pool = BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=128)
     manager = MambaManager(
-        spec,
+        new_kv_cache_group(["layer"], spec),
         block_pool=pool,
         enable_caching=True,
         kv_cache_group_id=0,
         scheduler_block_size=block_size,
     )
-    # MTP/EAGLE moves the checkpoint one block below the last full block.
-    manager.drop_eagle_checkpoint_block = True
     init_none_hash(sha256)
     prompt_tokens = 6 * block_size + 50
     request = Request(
@@ -288,7 +529,7 @@ def test_mamba_checkpoint_hash_maps_only_to_checkpoint_block(
             request,
             end,
             retention_interval=retention_interval,
-            replay_boundaries=[5 * block_size],
+            replay_boundaries=(5 * block_size,),
         )
         request.num_computed_tokens = end
 
@@ -313,15 +554,312 @@ def get_sliding_window_manager(
     needs_kv_cache_zeroing=False,
 ):
     # Tests don't exercise admission gating; pass a large cap that is a no-op.
-    return SlidingWindowManager(
-        sliding_window_spec,
+    return sliding_window_spec.manager_cls(
+        new_kv_cache_group(["layer"], sliding_window_spec),
         block_pool=block_pool,
         enable_caching=enable_caching,
         kv_cache_group_id=0,
-        scheduler_block_size=sliding_window_spec.block_size,
+        scheduler_block_size=sliding_window_spec.spec.block_size,
         needs_kv_cache_zeroing=needs_kv_cache_zeroing,
         max_admission_blocks_per_request=10**9,
     )
+
+
+def new_dflash_window_layer(num_speculative_tokens=2, **params):
+    # A 10-token tail by default: the 8-token window plus 2 drafts.
+    return DFlashSlidingWindowManager.layer_config(
+        AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32),
+        sliding_window=8,
+        num_speculative_tokens=num_speculative_tokens,
+        **params,
+    )
+
+
+def new_dflash_window_manager(layer, num_gpu_blocks, max_admission_blocks=10**9):
+    return layer.manager_cls(
+        new_kv_cache_group(["layer"], layer),
+        block_pool=BlockPool(
+            num_gpu_blocks=num_gpu_blocks, enable_caching=False, hash_block_size=4
+        ),
+        enable_caching=False,
+        kv_cache_group_id=0,
+        scheduler_block_size=4,
+        max_admission_blocks_per_request=max_admission_blocks,
+    )
+
+
+def test_dflash_window_backs_only_each_chunks_tail():
+    """Each chunk backs only its trailing tail, and freeing reaches the tails
+    that later chunks' null runs sit above."""
+    manager = new_dflash_window_manager(
+        new_dflash_window_layer(), num_gpu_blocks=32, max_admission_blocks=8
+    )
+    block_pool = manager.block_pool
+    num_free_blocks = block_pool.get_num_free_blocks()
+
+    # Two 40-token chunks plus a lookahead slot: blocks below
+    # (num_target_tokens - tail_tokens) // block_size stay null.
+    for num_computed, num_target_tokens in ((0, 40), (40, 80)):
+        num_tokens = num_target_tokens + 1
+        assert (
+            manager.get_num_blocks_to_allocate(
+                "r", num_tokens, [], num_computed, num_computed, num_target_tokens
+            )
+            == 4
+        )
+        manager.allocate_new_blocks("r", num_tokens, num_target_tokens)
+
+    def resident_blocks() -> list[int]:
+        return [i for i, b in enumerate(manager.req_to_blocks["r"]) if not b.is_null]
+
+    assert resident_blocks() == [7, 8, 9, 10, 17, 18, 19, 20]
+    assert block_pool.get_num_free_blocks() == num_free_blocks - 8
+
+    # Processed tokens have no drafts in flight, so 80 of them keep only the
+    # window from token 73 (block 18), like plain sliding window.
+    manager.remove_skipped_blocks("r", 80)
+    assert resident_blocks() == [18, 19, 20]
+    assert block_pool.get_num_free_blocks() == num_free_blocks - 3
+
+    # Admission subtracts the three held blocks from the eight-block cap.
+    assert manager.get_num_blocks_to_reserve("r", 81) == 5
+
+    # A later chunk adds four blocks, with another null run before its tail.
+    manager.allocate_new_blocks("r", 121, 120)
+    assert block_pool.get_num_free_blocks() == num_free_blocks - 7
+    assert manager.get_num_blocks_to_reserve("r", 121) == 1
+
+
+@pytest.mark.parametrize("max_in_flight_steps", [1, 2])
+def test_dflash_window_tail_covers_reads_after_rejected_drafts(max_in_flight_steps):
+    """An allocation's target tokens count the drafts of every step in flight.
+    If all of them are rejected, the next draft step reads the window below
+    the accepted tokens, which must still be backed."""
+    num_speculative_tokens = 3
+    layer = new_dflash_window_layer(
+        num_speculative_tokens=num_speculative_tokens,
+        max_in_flight_steps=max_in_flight_steps,
+    )
+    manager = new_dflash_window_manager(layer, num_gpu_blocks=128)
+    # Every alignment of the tail start within a block.
+    for num_target_tokens in range(40, 48):
+        req_id = str(num_target_tokens)
+        manager.allocate_new_blocks(req_id, num_target_tokens, num_target_tokens)
+        num_accepted_tokens = (
+            num_target_tokens - num_speculative_tokens * max_in_flight_steps
+        )
+        first_read = (
+            num_accepted_tokens - layer.manager_config.params.sliding_window + 1
+        )
+        blocks = manager.req_to_blocks[req_id]
+        assert blocks[0].is_null
+        assert not any(block.is_null for block in blocks[first_read // 4 :])
+
+
+def test_dflash_window_admission_cap_counts_in_flight_tails():
+    config = new_dflash_window_layer(
+        num_speculative_tokens=1, max_in_flight_steps=2
+    ).manager_config
+    # The processed prefix's window and two in-flight tails, 4 blocks each,
+    # below the plain sliding-window bound for 100 in-flight tokens.
+    assert DFlashSlidingWindowManager.max_admission_blocks(config, 4, 100, 1000) == 12
+    # The 7-token window below the processed tokens plus 4 in-flight tokens
+    # spans at most 4 blocks, as for plain sliding window.
+    assert DFlashSlidingWindowManager.max_admission_blocks(config, 4, 4, 1000) == 4
+
+
+@pytest.mark.parametrize(("num_tokens", "num_reserved_blocks"), [(5, 2), (200, 12)])
+def test_dflash_window_admission_reserves_at_most_the_request_span(
+    num_tokens, num_reserved_blocks
+):
+    """A short request never holds more drafter blocks than its tokens span, so
+    admission reserves the smaller of that span and the cap."""
+    manager = new_dflash_window_manager(
+        new_dflash_window_layer(), num_gpu_blocks=64, max_admission_blocks=12
+    )
+    assert manager.get_num_blocks_to_reserve("r", num_tokens) == num_reserved_blocks
+
+
+@pytest.mark.parametrize(
+    ("num_speculative_tokens", "num_lookahead_tokens", "chunks"),
+    [
+        (2, 3, [5] * 20),  # decode-sized steps: the window bound applies
+        (3, 3, [2] + [40] * 8),  # long chunks: the tail bound applies
+    ],
+)
+def test_dflash_window_admission_cap_covers_lookahead_slots(
+    num_speculative_tokens, num_lookahead_tokens, chunks
+):
+    """Each allocation also backs the drafts' lookahead slots past its target
+    tokens, so the cap that sizes the pool and gates admission counts them."""
+    layer = new_dflash_window_layer(
+        num_speculative_tokens=num_speculative_tokens,
+        num_lookahead_tokens=num_lookahead_tokens,
+    )
+    manager = new_dflash_window_manager(layer, num_gpu_blocks=64)
+
+    num_target_tokens = 0
+    max_held = 0
+    for chunk in chunks:
+        num_computed = num_target_tokens
+        manager.remove_skipped_blocks("r", num_computed)
+        num_target_tokens += chunk
+        num_tokens = num_target_tokens + num_lookahead_tokens
+        manager.get_num_blocks_to_allocate(
+            "r", num_tokens, [], num_computed, num_computed, num_target_tokens
+        )
+        manager.allocate_new_blocks("r", num_tokens, num_target_tokens)
+        held = sum(not block.is_null for block in manager.req_to_blocks["r"])
+        max_held = max(max_held, held)
+
+    # One step in flight, so at most one chunk of in-flight tokens.
+    config = layer.manager_config
+    cap = DFlashSlidingWindowManager.max_admission_blocks(config, 4, max(chunks), 1000)
+    cap_without_lookahead = DFlashSlidingWindowManager.max_admission_blocks(
+        config.replace_params(num_lookahead_tokens=0), 4, max(chunks), 1000
+    )
+    assert cap_without_lookahead < max_held <= cap
+
+
+@pytest.mark.parametrize(
+    ("cached", "max_length", "num_hit_blocks"),
+    [
+        ({8, 9}, 40, 10),  # the window before the request end is cached
+        ({8}, 40, 9),  # a missing block ends the hit there
+        ({7, 9}, 40, 8),  # the window's first block is missing: no drafter KV
+        (set(), 24, 6),  # the hit ends below the window: no drafter KV needed
+    ],
+)
+def test_dflash_window_hit_needs_only_the_window_before_request_end(
+    cached, max_length, num_hit_blocks
+):
+    block_size = 4
+    block_pool = BlockPool(
+        num_gpu_blocks=32, enable_caching=True, hash_block_size=block_size
+    )
+    block_hashes = [BlockHash(str(i).encode()) for i in range(10)]
+    for i in cached:
+        block_pool.cached_block_hash_to_block.insert(
+            make_block_hash_with_group_id(block_hashes[i], 0), block_pool.blocks[i + 10]
+        )
+
+    # The first draft of a 41-token request reads tokens 34..40, so the hit
+    # needs drafter blocks from block 8 on, not the 10-token tail's block 7.
+    (blocks,), hit_length = DFlashSlidingWindowManager.find_longest_cache_hit(
+        block_hashes=block_hashes,
+        max_length=max_length,
+        kv_cache_group_ids=[0],
+        block_pool=block_pool,
+        block_size=block_size,
+        manager_config=new_dflash_window_layer().manager_config,
+        alignment_tokens=block_size,
+        num_request_tokens=41,
+    )
+
+    assert hit_length == num_hit_blocks * block_size
+    assert [b.block_id for b in blocks] == [
+        i + 10 if i >= 8 else 0 for i in range(num_hit_blocks)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("retention_interval", "cached"), [(None, [2, 3, 4, 7, 8, 9]), (0, [8])]
+)
+def test_dflash_window_sparse_retention_caches_only_what_a_replay_reads(
+    retention_interval, cached
+):
+    """Sparse retention caches only the blocks a replay of the prompt reads,
+    not every chunk's tail, and the replay still hits."""
+    block_pool = BlockPool(num_gpu_blocks=32, enable_caching=True, hash_block_size=4)
+    layer = new_dflash_window_layer()
+    manager = get_sliding_window_manager(layer, block_pool)
+    init_none_hash(sha256)
+    request = Request(
+        request_id="r",
+        prompt_token_ids=list(range(40)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(4, sha256),
+    )
+    for start, end in [(0, 20), (20, 40)]:
+        manager.remove_skipped_blocks("r", start)
+        manager.allocate_new_blocks("r", end, end)
+        manager.cache_blocks(
+            request, end, retention_interval=retention_interval, replay_boundaries=[39]
+        )
+
+    assert [
+        i
+        for i, block_hash in enumerate(request.block_hashes)
+        if block_pool.get_cached_block(block_hash, [0])
+    ] == cached
+    _, hit_length = DFlashSlidingWindowManager.find_longest_cache_hit(
+        block_hashes=request.block_hashes,
+        max_length=39,
+        kv_cache_group_ids=[0],
+        block_pool=block_pool,
+        block_size=4,
+        manager_config=layer.manager_config,
+        alignment_tokens=4,
+        num_request_tokens=40,
+    )
+    assert hit_length == 36
+
+
+@pytest.mark.parametrize("num_external_tokens", [40, 41, 43])
+def test_dflash_window_load_holds_only_the_window(num_external_tokens):
+    """A KV-connector load has no drafts in flight, so it holds the same blocks
+    as plain sliding window: a connector moving the window fills all of them."""
+    layer = new_dflash_window_layer()
+
+    def held_after_load(layer) -> list[int]:
+        manager = new_dflash_window_manager(layer, num_gpu_blocks=32)
+        manager.add_local_computed_blocks("r", [], 0, num_external_tokens)
+        manager.allocate_external_computed_blocks("r", 0, num_external_tokens)
+        manager.allocate_new_blocks("r", num_external_tokens, num_external_tokens)
+        blocks = manager.req_to_blocks["r"]
+        return [i for i, b in enumerate(blocks) if not b.is_null]
+
+    held = held_after_load(layer)
+    assert held == held_after_load(
+        SlidingWindowManager.layer_config(layer.spec, sliding_window=8)
+    )
+    assert held[0] == (num_external_tokens - 8 + 1) // 4
+
+
+@pytest.mark.parametrize(
+    ("num_target_tokens", "resident_blocks"),
+    [
+        (40, [8, 9]),  # the load's window
+        (45, [8, 9, 10, 11]),
+        (52, [10, 11, 12]),  # the tail from token 42: no loaded block
+        (80, [17, 18, 19]),
+    ],
+)
+def test_dflash_window_chunk_after_load_backs_only_its_tail(
+    num_target_tokens, resident_blocks
+):
+    """A chunk past a KV-connector load leaves the loaded blocks below its tail
+    null, and reserves exactly the blocks it backs."""
+    block_pool = BlockPool(num_gpu_blocks=32, enable_caching=False, hash_block_size=4)
+    manager = get_sliding_window_manager(
+        new_dflash_window_layer(), block_pool, enable_caching=False
+    )
+    num_free_blocks = block_pool.get_num_free_blocks()
+
+    num_external_tokens = 40
+    num_blocks = manager.get_num_blocks_to_allocate(
+        "r", num_target_tokens, [], num_external_tokens, 0, num_target_tokens
+    )
+    manager.add_local_computed_blocks("r", [], 0, num_external_tokens)
+    manager.allocate_external_computed_blocks(
+        "r", 0, num_external_tokens, num_tokens_main_model=num_target_tokens
+    )
+    manager.allocate_new_blocks("r", num_target_tokens, num_target_tokens)
+
+    blocks = manager.req_to_blocks["r"]
+    assert [i for i, b in enumerate(blocks) if not b.is_null] == resident_blocks
+    assert num_free_blocks - block_pool.get_num_free_blocks() == num_blocks
 
 
 def get_chunked_local_attention_manager(
@@ -331,11 +869,11 @@ def get_chunked_local_attention_manager(
     needs_kv_cache_zeroing=False,
 ):
     return ChunkedLocalAttentionManager(
-        chunked_local_attention_spec,
+        new_kv_cache_group(["layer"], chunked_local_attention_spec),
         block_pool=block_pool,
         enable_caching=enable_caching,
         kv_cache_group_id=0,
-        scheduler_block_size=chunked_local_attention_spec.block_size,
+        scheduler_block_size=chunked_local_attention_spec.spec.block_size,
         needs_kv_cache_zeroing=needs_kv_cache_zeroing,
         max_admission_blocks_per_request=10**9,
     )
@@ -343,17 +881,16 @@ def get_chunked_local_attention_manager(
 
 def test_circular_buffer_allocates_one_block_for_the_request_lifetime():
     block_size = 4
-    spec = CircularBufferSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=8,
-        dtype=torch.bfloat16,
+    spec = CircularBufferManager.layer_config(
+        AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+        )
     )
     block_pool = BlockPool(
         num_gpu_blocks=10, enable_caching=True, hash_block_size=block_size
     )
     manager = CircularBufferManager(
-        spec,
+        new_kv_cache_group(["layer"], spec),
         block_pool=block_pool,
         enable_caching=True,
         kv_cache_group_id=0,
@@ -405,14 +942,11 @@ def test_circular_buffer_allocates_one_block_for_the_request_lifetime():
 def test_external_kpool_tail_zeroing(record_for_zeroing):
     """The kpool tail ring is never zeroed, transferred or not: a pool only
     reads ring slots its own request wrote."""
-    spec = CircularBufferSpec(
-        block_size=4,
-        num_kv_heads=2,
-        head_size=8,
-        dtype=torch.bfloat16,
+    spec = CircularBufferManager.layer_config(
+        AttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.bfloat16)
     )
     manager = CircularBufferManager(
-        spec,
+        new_kv_cache_group(["layer"], spec),
         block_pool=BlockPool(10, enable_caching=True, hash_block_size=4),
         enable_caching=True,
         kv_cache_group_id=0,
@@ -432,11 +966,10 @@ def test_external_kpool_tail_zeroing(record_for_zeroing):
 
 def test_sliding_window_records_new_blocks_for_zeroing():
     block_size = 2
-    spec = SlidingWindowSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
+    spec = SlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        ),
         sliding_window=4,
     )
     block_pool = BlockPool(
@@ -460,11 +993,10 @@ def test_sliding_window_records_new_blocks_for_zeroing():
 
 def test_chunked_local_attention_records_new_blocks_for_zeroing():
     block_size = 2
-    spec = ChunkedLocalAttentionSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
+    spec = ChunkedLocalAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        ),
         attention_chunk_size=4,
     )
     block_pool = BlockPool(
@@ -488,11 +1020,10 @@ def test_chunked_local_attention_records_new_blocks_for_zeroing():
 
 def test_chunked_local_attention_possible_cached_prefix():
     block_size = 2
-    chunked_local_attention_spec = ChunkedLocalAttentionSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
+    chunked_local_attention_spec = ChunkedLocalAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        ),
         attention_chunk_size=4,
     )
 
@@ -525,8 +1056,8 @@ def test_chunked_local_attention_possible_cached_prefix():
             max_length=len(block_hash_list) * block_size + tail_token,
             kv_cache_group_ids=[0],
             block_pool=block_pool,
-            kv_cache_spec=chunked_local_attention_spec,
-            drop_eagle_block=False,
+            block_size=chunked_local_attention_spec.spec.block_size,
+            manager_config=chunked_local_attention_spec.manager_config,
             alignment_tokens=block_size,
         )[0][0]
         assert len(computed_blocks) == expect_length
@@ -561,11 +1092,10 @@ def test_chunked_local_attention_possible_cached_prefix():
 
 def test_sliding_window_possible_cached_prefix():
     block_size = 2
-    sliding_window_spec = SlidingWindowSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
+    sliding_window_spec = SlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        ),
         sliding_window=4,
     )
 
@@ -596,8 +1126,8 @@ def test_sliding_window_possible_cached_prefix():
             max_length=len(block_hash_list) * block_size,
             kv_cache_group_ids=[0],
             block_pool=block_pool,
-            kv_cache_spec=sliding_window_spec,
-            drop_eagle_block=False,
+            block_size=sliding_window_spec.spec.block_size,
+            manager_config=sliding_window_spec.manager_config,
             alignment_tokens=block_size,
         )[0][0]
         assert len(computed_blocks) == expect_length
@@ -634,11 +1164,10 @@ def test_sliding_window_cache_hit_with_finer_hash_alignment():
     """Sliding-window lookup uses full blocks with finer hybrid-cache hashes."""
     hash_block_size = 2
     block_size = 4
-    sliding_window_spec = SlidingWindowSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
+    sliding_window_spec = SlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        ),
         sliding_window=8,
     )
     block_pool = BlockPool(
@@ -662,8 +1191,8 @@ def test_sliding_window_cache_hit_with_finer_hash_alignment():
         max_length=8,
         kv_cache_group_ids=[0],
         block_pool=block_pool,
-        kv_cache_spec=sliding_window_spec,
-        drop_eagle_block=False,
+        block_size=sliding_window_spec.spec.block_size,
+        manager_config=sliding_window_spec.manager_config,
         alignment_tokens=hash_block_size,
     )
 
@@ -672,11 +1201,8 @@ def test_sliding_window_cache_hit_with_finer_hash_alignment():
 
 
 def test_chunked_local_attention_remove_skipped_blocks():
-    attention_spec = ChunkedLocalAttentionSpec(
-        block_size=2,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
+    attention_spec = ChunkedLocalAttentionManager.layer_config(
+        AttentionSpec(block_size=2, num_kv_heads=1, head_size=1, dtype=torch.float32),
         attention_chunk_size=4,
     )
 
@@ -733,11 +1259,8 @@ def test_chunked_local_attention_remove_skipped_blocks():
 
 
 def test_sliding_window_remove_skipped_blocks():
-    sliding_window_spec = SlidingWindowSpec(
-        block_size=2,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
+    sliding_window_spec = SlidingWindowManager.layer_config(
+        AttentionSpec(block_size=2, num_kv_heads=1, head_size=1, dtype=torch.float32),
         sliding_window=4,
     )
 
@@ -810,16 +1333,15 @@ def test_sliding_window_remove_skipped_blocks():
 
 def test_rswa_remove_skipped_blocks_gap_range():
     block_size = 4
-    rswa_spec = RSWASpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
+    rswa_spec = RSWAManager.layer_config(
+        AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        ),
         rswa_window=8,
     )
     block_pool = BlockPool(num_gpu_blocks=2000, enable_caching=True, hash_block_size=4)
     manager = RSWAManager(
-        rswa_spec,
+        new_kv_cache_group(["layer"], rswa_spec),
         block_pool=block_pool,
         enable_caching=True,
         kv_cache_group_id=0,
@@ -855,11 +1377,10 @@ def test_rswa_remove_skipped_blocks_gap_range():
 
 def test_get_num_blocks_to_allocate():
     block_size = 2
-    sliding_window_spec = SlidingWindowSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
+    sliding_window_spec = SlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        ),
         sliding_window=4,  # Placeholder value, not related to test result
     )
 
@@ -889,11 +1410,10 @@ def test_get_num_blocks_to_allocate():
 def test_evictable_cached_blocks_not_double_allocated():
     block_size = 2
     sliding_window_length = 2 * block_size
-    sliding_window_spec = SlidingWindowSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
+    sliding_window_spec = SlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        ),
         sliding_window=sliding_window_length,
     )
 
@@ -932,11 +1452,10 @@ def test_evictable_cached_blocks_not_double_allocated():
 
 def test_chunked_local_attention_get_num_blocks_to_allocate():
     block_size = 2
-    attention_spec = ChunkedLocalAttentionSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
+    attention_spec = ChunkedLocalAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        ),
         attention_chunk_size=4,  # Placeholder value, not related to test result
     )
 
@@ -972,22 +1491,21 @@ def test_predictor_matches_allocator_blocks_calculation_with_admission_cap():
     sliding_window = 8  # 4-block live window
     cap = sliding_window // block_size
 
-    spec = SlidingWindowSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
+    spec = SlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        ),
         sliding_window=sliding_window,
     )
     block_pool = BlockPool(
         num_gpu_blocks=100, enable_caching=True, hash_block_size=block_size
     )
     manager = SlidingWindowManager(
-        spec,
+        new_kv_cache_group(["layer"], spec),
         block_pool=block_pool,
         enable_caching=False,
         kv_cache_group_id=0,
-        scheduler_block_size=spec.block_size,
+        scheduler_block_size=spec.spec.block_size,
         max_admission_blocks_per_request=cap,
     )
 
@@ -1016,17 +1534,18 @@ def test_predictor_matches_allocator_blocks_calculation_with_admission_cap():
 
 def test_pop_blocks_for_free_trims_null_head():
     block_size = 2
-    spec = SlidingWindowSpec(
+    spec = AttentionSpec(
         block_size=block_size,
         num_kv_heads=1,
         head_size=1,
         dtype=torch.float32,
-        sliding_window=4,
     )
     block_pool = BlockPool(
         num_gpu_blocks=10, enable_caching=True, hash_block_size=block_size
     )
-    manager = get_sliding_window_manager(spec, block_pool)
+    manager = get_sliding_window_manager(
+        SlidingWindowManager.layer_config(spec, sliding_window=4), block_pool
+    )
     null = block_pool.null_block
     real = block_pool.get_new_blocks(2)
     manager.req_to_blocks["swa"] = [null] * 3 + real

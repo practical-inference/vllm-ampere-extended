@@ -91,6 +91,17 @@ If you run out of CPU RAM, try the following options:
 - (Multi-modal models only) you can set the size of multi-modal cache by setting `mm_processor_cache_gb` engine argument (default 4 GiB).
 - (CPU backend only) you can set the size of KV cache using `VLLM_CPU_KVCACHE_SPACE` environment variable, in GiB (default 0, meaning vLLM doesn't override the KV cache size through this variable).
 
+## Speculative-window memory for hybrid mamba models
+
+Hybrid-state (mamba + full-attention) models running MTP speculative decoding reserve a per-request speculative window even when the dynamic spec-tier table (`num_speculative_tokens_per_batch_size`) resolves the step to K=0 at high batch counts. Two opt-in environment variables make that memory reclaimable:
+
+- `VLLM_MAMBA_PRICED_ADMISSION` (default `0`): when a waiting request cannot admit at its scheduled tier's state footprint, retry the admission at the K=0 tier (the speculative window as null row slots) before stalling. The admitted tier is pinned per request and promoted back when the count-based tier rises.
+- `VLLM_MAMBA_K0_SLOT_RELEASE` (default `0`): release running rows' idle speculative windows back to the pool at the K=0 crossing; released rows promote (their windows refill) when the batch drains and the tier rises. Requires a mamba spec-tier table.
+
+Both default to off. The release is demand-gated: it fires when admissions actually stall on blocks, not on the tier alone.
+
+The hybrid-mamba pool is shared between the attention and mamba groups; when it runs full, the multi-group allocation raises instead of routing through preemption. `--kv-cache-valve-threshold <fraction>` (default `0.0`, disabled) preempts the most-recently-scheduled running request to restore slack before allocation failure. Its primary trigger is admission demand: the previous step's waiting admission stalled on a block shortage that one preemption relieves (`free < demand <= free + tail_blocks`, demand recorded at the failed admission) — independent of pool size and workload fill. The fraction adds a proactive trigger (preempt once KV usage reaches it, before any admission fails) for operators who want earlier preemption; its value needs no relation to the pool size or workload. With these mechanisms enabled the valve is part of the recommended configuration under pressure.
+
 ## Multi-modal input limits
 
 You can allow a smaller number of multi-modal items per prompt to reduce the memory footprint of the model:
@@ -130,6 +141,21 @@ llm = LLM(
 )
 ```
 
+!!! note
+    If [embedding inputs](../features/multimodal_inputs.md#embedding-inputs) are enabled (`enable_mm_embeds=True`, which EC/KV consumers turn on automatically), a zero limit only disables raw inputs: the modality still accepts pre-computed embeddings and reserves encoder cache space for them.
+    Also set `"allow_embeds": False` to disable it completely:
+
+    ```python
+    from vllm import LLM
+
+    # Accept image embeddings, but neither videos nor video embeddings
+    llm = LLM(
+        model="Qwen/Qwen2.5-VL-3B-Instruct",
+        enable_mm_embeds=True,
+        limit_mm_per_prompt={"image": 0, "video": {"count": 0, "allow_embeds": False}},
+    )
+    ```
+
 ### Configurable options
 
 `limit_mm_per_prompt` also accepts configurable options per modality. In the configurable form, you still specify `count`, and you may optionally provide size hints that control how vLLM profiles and reserves memory for your multi‑modal inputs. This helps you tune memory for the actual media you expect, instead of the model’s absolute maxima.
@@ -166,6 +192,7 @@ For backward compatibility, passing an integer works as before and is interprete
 !!! note
     - The size hints affect memory profiling only. They shape the dummy inputs used to compute reserved activation sizes. They do not change how inputs are actually processed at inference time.
     - If a hint exceeds what the model can accept, vLLM clamps it to the model's effective maximum and may log a warning.
+    - For Qwen2-VL-family models, increasing `max_model_len` can increase the profiled video size and reduce the memory available for the KV cache. Profiling remains subject to the processor's pixel limits and the frame cap. Set `video` hints to profile the videos you expect instead.
 
 !!! warning
     These size hints currently only affect activation memory profiling. Encoder cache size is determined by the actual inputs at runtime and is not limited by these hints.

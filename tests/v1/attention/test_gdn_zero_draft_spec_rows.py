@@ -4,11 +4,14 @@
 
 `build_for_cudagraph_capture` derives the draft count from the query length
 (`num_decode_draft_tokens = query_len - 1`), so a capture shape of one token
-per request describes rows with zero drafts. `GDNAttentionMetadataBuilder`
-routes every row with `num_decode_draft_tokens_cpu >= 0` through the
-speculative path, zero drafts included: that path is the only one that
-applies each row's accepted-token offset to the recurrent state, so a
-zero-draft decode row must not fall back to the plain decode path.
+per request describes rows with zero drafts. By default
+`GDNAttentionMetadataBuilder` routes every row with
+`num_decode_draft_tokens_cpu >= 0` through the speculative path, zero drafts
+included: that path is the only one that applies each row's accepted-token
+offset to the recurrent state, so a zero-draft decode row must not fall back
+to the plain decode path. When the K0 env knobs enable the V2 align
+preprocess fold, the fold applies the offset in preprocess instead and
+draft-less decode rows take the regular decode path.
 """
 
 import pytest
@@ -32,7 +35,7 @@ NUM_SPEC = 3
 
 def _builder(
     use_spec_decode: bool,
-    mamba_cache_mode: str = "none",
+    enable_prefix_caching: bool = False,
     shapes: tuple[tuple[int, ...], ...] = ((16, 64),),
     dtypes: tuple[torch.dtype, ...] = (torch.float16,),
 ) -> GDNAttentionMetadataBuilder:
@@ -46,14 +49,14 @@ def _builder(
         if use_spec_decode
         else None
     )
-    # "none" keeps the block table as-is; the align gather needs columns for
-    # the speculative blocks, which `_decode_metadata` appends on request.
-    vllm_config.cache_config.mamba_cache_mode = mamba_cache_mode
+    # Without prefix caching the block table is kept as-is; with it, the gather
+    # needs columns for the speculative blocks, which `_decode_metadata` appends
+    # on request.
+    vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
     mamba_spec = MambaSpec(
         block_size=BLOCK_SIZE,
         shapes=shapes,
         dtypes=dtypes,
-        num_speculative_blocks=NUM_SPEC,
     )
 
     return GDNAttentionMetadataBuilder(
@@ -89,8 +92,8 @@ def _decode_metadata(builder, num_accepted: list[int], seq_len: int = 64):
     common = create_common_attn_metadata(
         batch, BLOCK_SIZE, DEVICE, arange_block_indices=True
     )
-    if builder.vllm_config.cache_config.mamba_cache_mode == "align":
-        # Align gathers the last 1 + num_speculative_blocks columns starting at
+    if builder.vllm_config.cache_config.enable_prefix_caching:
+        # The gather takes the last 1 + num_speculative_blocks columns starting at
         # the request's current block, so the table has to reach past the end of
         # the sequence -- at runtime it is sized by max_model_len, while the
         # test helper sizes it by seq_len.
@@ -150,14 +153,26 @@ def test_plain_decode_without_spec_decode_skips_the_speculative_path():
 
 
 @pytest.mark.parametrize(
-    "mamba_cache_mode, shapes, dtypes",
+    "enable_prefix_caching, shapes, dtypes",
     [
-        ("none", ((16, 64),), (torch.float16,)),
+        (False, ((16, 64),), (torch.float16,)),
+        # Kimi-Linear's KDA layers subclass GatedDeltaNetAttention and consume
+        # this same metadata, and prefix caching (which Kimi enables by
+        # default) puts the cache in align mode -- so the guarantee has to hold
+        # for that state shape and mode too (default routing: the align fold
+        # is env-gated).
+        (
+            True,
+            MambaStateShapeCalculator.kda_state_shape(
+                tp_world_size=1, num_heads=4, head_dim=32, num_spec=NUM_SPEC
+            ),
+            (torch.bfloat16, torch.bfloat16),
+        ),
     ],
-    ids=["gdn_none"],
+    ids=["gdn_no_prefix_caching", "kimi_kda_prefix_caching"],
 )
 def test_zero_draft_batch_still_applies_the_accepted_token_offset(
-    mamba_cache_mode, shapes, dtypes
+    enable_prefix_caching, shapes, dtypes
 ):
     """Upstream routing (no align fold): a batch of zero-draft rows stays on
     the speculative path, the only reader that applies each row's
@@ -174,7 +189,7 @@ def test_zero_draft_batch_still_applies_the_accepted_token_offset(
     meta = _decode_metadata(
         _builder(
             use_spec_decode=True,
-            mamba_cache_mode=mamba_cache_mode,
+            enable_prefix_caching=enable_prefix_caching,
             shapes=shapes,
             dtypes=dtypes,
         ),
@@ -202,9 +217,12 @@ def test_zero_draft_batch_still_applies_the_accepted_token_offset(
         assert (read != fallback) == (num_accepted > 1)
 
 
-def test_align_fold_routes_zero_draft_rows_to_the_regular_path():
-    """With the align preprocess fold active (V2 runner), a batch of
-    zero-draft decode rows takes the regular decode path.
+def test_align_fold_routes_zero_draft_rows_to_the_regular_path(
+    monkeypatch,
+):
+    """With the align preprocess fold active (V2 runner + the K0 env
+    knobs), a batch of zero-draft decode rows takes the regular decode
+    path.
 
     The fold applies each row's pending accepted-token offset to the running
     block (column 0) in preprocess, so the plain decode kernels start from the
@@ -212,11 +230,12 @@ def test_align_fold_routes_zero_draft_rows_to_the_regular_path():
     T=1 window. The KDA state shape is kept from the upstream-routing case to
     pin the same guarantee for Kimi-Linear-style layers in align mode.
     """
+    monkeypatch.setenv("VLLM_MAMBA_K0_SLOT_RELEASE", "1")
     accepted = [NUM_SPEC, 1]
     meta = _decode_metadata(
         _builder(
             use_spec_decode=True,
-            mamba_cache_mode="align",
+            enable_prefix_caching=True,
             shapes=MambaStateShapeCalculator.kda_state_shape(
                 tp_world_size=1, num_heads=4, head_dim=32, num_spec=NUM_SPEC
             ),
