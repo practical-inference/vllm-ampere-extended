@@ -35,6 +35,9 @@ struct UnifiedParserState {
     /// produce the final count on `Done`; per-delta counts are carried by
     /// each `TextDelta` event itself.
     reasoning_tokens: usize,
+    /// Whether this turn already committed visible text or an accepted tool
+    /// call.
+    visible_content: bool,
 }
 
 impl UnifiedParserState {
@@ -45,6 +48,7 @@ impl UnifiedParserState {
             parser_failed: false,
             open_call_index: None,
             reasoning_tokens: 0,
+            visible_content: false,
         }
     }
 
@@ -99,10 +103,16 @@ impl UnifiedParserState {
             Ok(output) => self.process_parser_output(output, &mut events)?,
             // The output stopped inside a tool call (`max_tokens`, a stop
             // string): drop the unfinished markup like Python's parser engine
-            // instead of returning it as text. Earlier events stand.
+            // instead of returning it as text. Earlier events stand. An
+            // unclosed region that registered nothing would otherwise vanish
+            // the whole turn, so leak its buffered text when the turn is
+            // empty and the model has something recoverable to see.
             Err(error) if error.is_incomplete_tool_call() => {
                 self.open_call_index = None;
-                let _ = self.parser.reset();
+                let recovered = self.parser.reset();
+                if !self.visible_content && recovered.contains(|ch: char| !ch.is_whitespace()) {
+                    push_text_delta(&mut events, AssistantBlockKind::Text, recovered);
+                }
             }
             Err(error) => {
                 warn!(
@@ -129,6 +139,7 @@ impl UnifiedParserState {
             match event {
                 UnifiedParserEvent::Text(delta) => {
                     self.open_call_index = None;
+                    self.visible_content |= delta.chars().any(|ch| !ch.is_whitespace());
                     push_text_delta(events, AssistantBlockKind::Text, delta);
                 }
                 UnifiedParserEvent::Reasoning(piece) => {
@@ -155,6 +166,9 @@ impl UnifiedParserState {
         events: &mut Vec<AssistantEvent>,
     ) -> Result<()> {
         if let Some(name) = item.name {
+            // A named delta is an accepted tool call: the turn has visible
+            // output, so no unclosed-region recovery may leak on top of it.
+            self.visible_content = true;
             let is_new_tool = match self.open_call_index {
                 Some(open_call_index) => open_call_index != item.tool_index,
                 None => true,
@@ -309,7 +323,7 @@ mod tests {
 
     use futures::{StreamExt as _, stream};
     use vllm_parser::reasoning::ReasoningError;
-    use vllm_parser::tool::{Tool, ToolCallDelta};
+    use vllm_parser::tool::{Tool, ToolCallDelta, ToolParserError};
     use vllm_parser::unified::{Gemma4UnifiedParser, UnifiedParserError, UnifiedParserOutput};
     use vllm_text::DecodedText;
     use vllm_tokenizer::test_utils::TestTokenizer;
@@ -333,6 +347,7 @@ mod tests {
         tool_call_id: Option<String>,
         finish_output: Option<UnifiedParserOutput>,
         finish_error_reset_text: Option<String>,
+        finish_incomplete_reset_text: Option<String>,
     }
 
     impl ScriptedParser {
@@ -343,6 +358,7 @@ mod tests {
                 tool_call_id: Some("call_test".to_string()),
                 finish_output: None,
                 finish_error_reset_text: None,
+                finish_incomplete_reset_text: None,
             }
         }
 
@@ -353,6 +369,11 @@ mod tests {
 
         fn with_finish_error(mut self, reset_text: &str) -> Self {
             self.finish_error_reset_text = Some(reset_text.to_string());
+            self
+        }
+
+        fn with_incomplete_finish(mut self, reset_text: &str) -> Self {
+            self.finish_incomplete_reset_text = Some(reset_text.to_string());
             self
         }
     }
@@ -404,6 +425,12 @@ mod tests {
                     ReasoningError::MissingToken {
                         token: "</tool_call>".to_string(),
                     },
+                ));
+            }
+            if let Some(reset_text) = self.finish_incomplete_reset_text.take() {
+                self.reset_text = reset_text;
+                return Err(UnifiedParserError::Tool(
+                    ToolParserError::IncompleteToolCall { parser: "scripted" },
                 ));
             }
             Ok(self.finish_output.take().unwrap_or_default())
@@ -906,10 +933,12 @@ mod tests {
         );
     }
 
-    /// The output stopped inside a tool call (`max_tokens`, a stop string): the
-    /// unfinished markup is dropped and earlier text, if any, is kept.
+    /// The output stopped inside a tool call (`max_tokens`, a stop string): a
+    /// turn that registered nothing leaks the buffered markup so the turn is
+    /// not lost; a turn with visible content drops the markup and keeps the
+    /// earlier text.
     #[tokio::test]
-    async fn unified_stream_drops_incomplete_gemma4_tool_call_at_eos() {
+    async fn unified_stream_incomplete_gemma4_tool_call_leaks_empty_turn_drops_after_content() {
         let tools = vec![Tool {
             name: "write_file".to_string(),
             description: None,
@@ -937,11 +966,20 @@ mod tests {
                 .collect::<crate::Result<Vec<_>>>()
                 .unwrap();
 
-            let text = (!prefix.is_empty()).then(|| AssistantEvent::TextDelta {
-                kind: AssistantBlockKind::Text,
-                delta: prefix.to_string(),
-                token_count: None,
-            });
+            let text = if prefix.is_empty() {
+                AssistantEvent::TextDelta {
+                    kind: AssistantBlockKind::Text,
+                    delta: "<|tool_call>call:write_file{content:<|\"|>hello world<|\"|>"
+                        .to_string(),
+                    token_count: None,
+                }
+            } else {
+                AssistantEvent::TextDelta {
+                    kind: AssistantBlockKind::Text,
+                    delta: prefix.to_string(),
+                    token_count: None,
+                }
+            };
             let done = AssistantEvent::Done {
                 usage: done_usage(0),
                 timestamps: Default::default(),
@@ -952,11 +990,7 @@ mod tests {
                 weight_versions: None,
                 routed_experts: None,
             };
-            assert_eq!(
-                events,
-                text.into_iter().chain([done]).collect::<Vec<_>>(),
-                "{prefix:?}"
-            );
+            assert_eq!(events, [text, done], "{prefix:?}");
         }
     }
 
@@ -998,5 +1032,71 @@ mod tests {
                 .collect();
             assert_eq!(text, "Checking the weather. ", "deltas: {deltas:?}");
         }
+    }
+
+    /// An unclosed tool region on an otherwise empty turn registers nothing:
+    /// the buffered markup is leaked as text so the turn is not lost.
+    #[tokio::test]
+    async fn unified_stream_finish_leaks_unclosed_tool_region_when_turn_empty() {
+        let events = collect(
+            ScriptedParser::new([ScriptedStep::Output(UnifiedParserOutput::default())])
+                .with_incomplete_finish("get_weather<arg_key>city</arg_key>"),
+            vec![finished_delta("")],
+        )
+        .await;
+
+        assert_eq!(
+            events,
+            vec![
+                AssistantEvent::TextDelta {
+                    kind: AssistantBlockKind::Text,
+                    delta: "get_weather<arg_key>city</arg_key>".to_string(),
+                    token_count: None,
+                },
+                AssistantEvent::Done {
+                    usage: done_usage(0),
+                    timestamps: Default::default(),
+                    spec_decode_metrics: None,
+                    finish_reason: crate::FinishReason::Stop(None),
+                    kv_transfer_params: None,
+                    ec_transfer_params: None,
+                    weight_versions: None,
+                    routed_experts: None,
+                },
+            ]
+        );
+    }
+
+    /// A turn that already emitted visible text parses exactly as before:
+    /// the unclosed region's markup is dropped at end-of-stream.
+    #[tokio::test]
+    async fn unified_stream_finish_drops_unclosed_region_after_visible_content() {
+        let events = collect(
+            ScriptedParser::new([ScriptedStep::Output(text("Checking. "))])
+                .with_incomplete_finish("get_weather<arg_key>city</arg_key>"),
+            vec![finished_delta("")],
+        )
+        .await;
+
+        assert_eq!(
+            events,
+            vec![
+                AssistantEvent::TextDelta {
+                    kind: AssistantBlockKind::Text,
+                    delta: "Checking. ".to_string(),
+                    token_count: None,
+                },
+                AssistantEvent::Done {
+                    usage: done_usage(0),
+                    timestamps: Default::default(),
+                    spec_decode_metrics: None,
+                    finish_reason: crate::FinishReason::Stop(None),
+                    kv_transfer_params: None,
+                    ec_transfer_params: None,
+                    weight_versions: None,
+                    routed_experts: None,
+                },
+            ]
+        );
     }
 }
