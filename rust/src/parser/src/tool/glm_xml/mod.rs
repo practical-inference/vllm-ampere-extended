@@ -53,6 +53,9 @@ enum GlmEvent {
     },
     ToolCallStart,
     ToolCall {
+        /// Prose abandoned by a stray start marker, leaked as text so model
+        /// output is never silently dropped (issue #60703).
+        leaked_prefix: String,
         name: String,
         raw_params: Vec<(String, String)>,
     },
@@ -91,8 +94,15 @@ impl GlmXmlToolParser {
                     tool_call_end_scan: MarkerScanState::default(),
                 };
             }
-            GlmEvent::ToolCall { name, raw_params } => {
+            GlmEvent::ToolCall {
+                leaked_prefix,
+                name,
+                raw_params,
+            } => {
                 self.mode = GlmMode::AfterToolCall;
+                if !leaked_prefix.is_empty() {
+                    output.push_text(&leaked_prefix);
+                }
                 let arguments = self.tool_parameters.convert_params_with_schema(&name, raw_params);
                 // The template renders JSON values with Python separators.
                 let arguments = JsonStyle::Spaced
@@ -195,6 +205,12 @@ fn ignored_rest_event(input: &mut GlmInput<'_>) -> ModalResult<GlmEvent> {
 }
 
 /// Parse a complete GLM tool call.
+///
+/// A start marker inside the name region (before the first `<arg_key>`) means
+/// the outer region was opened by a stray marker in prose (issue #60703): the
+/// genuine call starts at the inner marker. This mirrors qwen3's restart
+/// transition (#59928); the abandoned prefix leaks as text instead of being
+/// dropped, matching the leak-on-unclosed recovery in `vllm-chat`.
 fn tool_call_event(
     input: &mut GlmInput<'_>,
     separator: Separator,
@@ -206,11 +222,28 @@ fn tool_call_event(
     )
     .parse_next(input)?;
 
-    parse_tool_call_body(body, separator)
+    let arg_key = body.find(ARG_KEY_START);
+    let restart = body
+        .match_indices(TOOL_CALL_START)
+        .find(|(at, _)| arg_key.is_none_or(|arg_key| *at < arg_key));
+    let (leaked_prefix, body) = match restart {
+        Some((at, marker)) => (Some(&body[..at]), &body[at + marker.len()..]),
+        None => (None, body),
+    };
+    let (name, raw_params) = parse_tool_call_body(body, separator)?;
+
+    Ok(GlmEvent::ToolCall {
+        leaked_prefix: leaked_prefix.unwrap_or_default().to_string(),
+        name,
+        raw_params,
+    })
 }
 
-/// Parse a GLM tool-call body.
-fn parse_tool_call_body(body: &str, separator: Separator) -> ModalResult<GlmEvent> {
+/// Parse a GLM tool-call body into its function name and raw parameters.
+fn parse_tool_call_body(
+    body: &str,
+    separator: Separator,
+) -> ModalResult<(String, Vec<(String, String)>)> {
     let mut input = body;
     let (name, raw_params) = match separator {
         Separator::Newline => seq!(
@@ -231,10 +264,7 @@ fn parse_tool_call_body(body: &str, separator: Separator) -> ModalResult<GlmEven
         .parse_next(&mut input)?,
     };
 
-    Ok(GlmEvent::ToolCall {
-        name: name.to_string(),
-        raw_params,
-    })
+    Ok((name.to_string(), raw_params))
 }
 
 /// Parse a GLM-4.5 newline-separated function name.
@@ -534,5 +564,86 @@ mod tests {
 
         assert_eq!(output.normal_text(), "");
         assert_eq!(output.calls().len(), 1);
+    }
+
+    // Regression tests for issue #60703: a stray start marker in prose must
+    // not swallow the genuine call that follows. Scenario parity with the
+    // qwen3 restart (#59928) and the glm47 Python fix (#60842/#60813).
+
+    #[test]
+    fn glm45_recovers_call_after_stray_start_marker() {
+        let start = concat!("<", "tool_call>");
+        let end = concat!("</", "tool_call>");
+        let a = concat!("<", "arg_key>");
+        let ae = concat!("</", "arg_key>");
+        let v = concat!("<", "arg_value>");
+        let ve = concat!("</", "arg_value>");
+        let text = format!(
+            "Fetching the page. I will issue a {start} for it.\n\
+             {start}get_weather\n{a}city{ae}{v}Tokyo{ve}{end}"
+        );
+
+        let mut parser = Glm45MoeToolParser::new(&test_tools());
+        let streamed = collect_stream(&mut parser, &split_by_chars(&text, 13));
+
+        assert_eq!(streamed.calls().len(), 1);
+        assert_eq!(streamed.calls()[0].name.as_deref(), Some("get_weather"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&streamed.calls()[0].arguments).unwrap(),
+            json!({"city": "Tokyo"})
+        );
+        assert!(streamed.normal_text().contains("Fetching the page."));
+
+        let mut parser = Glm45MoeToolParser::new(&test_tools());
+        let complete = parser.parse_complete(&text).unwrap();
+
+        assert_eq!(complete.calls().len(), 1);
+        assert_eq!(complete.calls()[0].name.as_deref(), Some("get_weather"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&complete.calls()[0].arguments).unwrap(),
+            json!({"city": "Tokyo"})
+        );
+    }
+
+    #[test]
+    fn glm47_recovers_call_after_stray_start_markers() {
+        let start = concat!("<", "tool_call>");
+        let end = concat!("</", "tool_call>");
+        let a = concat!("<", "arg_key>");
+        let ae = concat!("</", "arg_key>");
+        let v = concat!("<", "arg_value>");
+        let ve = concat!("</", "arg_value>");
+        let real = format!("{start}get_weather{a}city{ae}{v}Tokyo{ve}{end}");
+        let mut parser = Glm47MoeToolParser::new(&test_tools());
+
+        let output = collect_stream(&mut parser, &["text ", start, real.as_str()]);
+
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(output.calls()[0].name.as_deref(), Some("get_weather"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
+            json!({"city": "Tokyo"})
+        );
+    }
+
+    #[test]
+    fn glm45_start_marker_inside_parameter_value_does_not_restart() {
+        let start = concat!("<", "tool_call>");
+        let end = concat!("</", "tool_call>");
+        let a = concat!("<", "arg_key>");
+        let ae = concat!("</", "arg_key>");
+        let v = concat!("<", "arg_value>");
+        let ve = concat!("</", "arg_value>");
+        let mut parser = Glm45MoeToolParser::new(&test_tools());
+
+        let text = format!("{start}write_file\n{a}content{ae}{v}Document {start} usage{ve}{end}");
+        let output = parser.parse_complete(&text).unwrap();
+
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(output.calls()[0].name.as_deref(), Some("write_file"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
+            json!({"content": format!("Document {start} usage")})
+        );
     }
 }

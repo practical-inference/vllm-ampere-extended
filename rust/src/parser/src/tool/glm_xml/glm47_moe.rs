@@ -15,7 +15,7 @@ use crate::tool::{Result, StructuralTagBuilder, Tool, ToolParser, ToolParserOutp
 pub struct Glm47MoeToolParser(GlmXmlToolParser);
 
 impl Glm47MoeToolParser {
-    fn new(tools: &[Tool]) -> Self {
+    pub(super) fn new(tools: &[Tool]) -> Self {
         Self(GlmXmlToolParser::new(tools, Separator::Flexible))
     }
 }
