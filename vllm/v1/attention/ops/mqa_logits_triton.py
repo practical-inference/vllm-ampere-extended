@@ -37,6 +37,18 @@ _PREFILL_BM_AUTOTUNE_CONFIGS = [
 ]
 _PREFILL_BM_BLOCK_M = 8
 
+# Regime split for the prefill schedule default (SM80 sweep,
+# `benchmarks/kernels/bench_fp8_mqa_logits_prefill.py --window-frac`):
+# row-blocked wins while rows attend a narrow span of the pool, legacy
+# wins once rows attend ~the whole pool (its one-CTA-per-row grid
+# saturates the SMs there; row-blocked's wider CTAs serialize the K
+# stream). Threshold sits below the measured crossover.
+_BM_MAX_WINDOW_FRAC = 0.5
+
+
+def _prefill_wants_row_blocked(max_seqlen_k: int, pool_rows: int) -> bool:
+    return max_seqlen_k < pool_rows * _BM_MAX_WINDOW_FRAC
+
 
 _E4M3FN_BF16_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
 
@@ -516,6 +528,7 @@ def fp8_mqa_logits_triton(
     cu_seqlen_ks: torch.Tensor,
     cu_seqlen_ke: torch.Tensor,
     clean_logits: bool = True,
+    max_seqlen_k: int | None = None,
 ) -> torch.Tensor:
     """Triton implementation of DeepGEMM's fp8_mqa_logits.
 
@@ -528,6 +541,11 @@ def fp8_mqa_logits_triton(
         clean_logits: when False, skip the -inf pre-fill of the output
             (consumers read the left-justified `[0, ke - ks)` span per row).
             Matches DeepGEMM.
+        max_seqlen_k: host-known upper bound on the per-row window
+            (`(ke - ks).max()`), matching the DeepGEMM sibling's
+            `max_seqlen_k`. Selects the prefill schedule without a device
+            sync; when omitted, the bound is read with one 4-byte D2H
+            copy (negligible at prefill cadence).
 
     Returns:
         logits:       [M, N] float32
@@ -559,9 +577,18 @@ def fp8_mqa_logits_triton(
     k_bf16 = k_fp8.to(torch.bfloat16)
 
     # Read os.environ directly, NOT the envs machinery: enable_envs_cache()
-    # freezes envs.* after engine init, and this switch must stay live per
-    # call (escape hatch / A/B). Declared in vllm/envs.py for documentation.
+    # freezes envs.* after engine init, and these switches must stay live
+    # per call (escape hatch / A/B). Declared in vllm/envs.py for docs.
+    # LEGACY=1 forces the legacy schedule, BM=1 forces row-blocked; with
+    # neither set the regime rule picks: row-blocked for narrow windows
+    # (its win), legacy when rows attend ~the whole pool (measured 0.93x
+    # row-blocked at full pool — its wider CTAs serialize the K stream).
     legacy = os.environ.get("VLLM_MQA_LOGITS_LEGACY", "0") == "1"
+    if not legacy and os.environ.get("VLLM_MQA_LOGITS_BM", "0") != "1":
+        bound = max_seqlen_k
+        if bound is None:
+            bound = int((cu_seqlen_ke - cu_seqlen_ks).max().item())
+        legacy = not _prefill_wants_row_blocked(bound, N)
     if legacy:
         # Grid depends on the autotuned BLOCK_N.
         grid = lambda meta: (M, triton.cdiv(N, meta["BLOCK_N"]))  # noqa: E731
@@ -650,21 +677,31 @@ def warmup_fp8_mqa_logits_triton(
     weights = torch.zeros(m, num_heads, dtype=torch.float32, device=device)
     ks = torch.zeros(m, dtype=torch.int32, device=device)
     ke = torch.full((m,), n, dtype=torch.int32, device=device)
-    # Prime BOTH schedules: the legacy/bm selection is read per call, and
+    # Prime BOTH schedules: the schedule selection is read per call, and
     # an unwarmed cache sweeps inline in live traffic (do_bench's 256 MiB
     # L2-flush OOMs a ~97%-full engine). Priming both keeps the
-    # VLLM_MQA_LOGITS_LEGACY escape hatch safe after init.
-    saved = os.environ.get("VLLM_MQA_LOGITS_LEGACY")
+    # VLLM_MQA_LOGITS_LEGACY / VLLM_MQA_LOGITS_BM escape hatches safe
+    # after init. Each call force-flags its schedule — the warmup shape
+    # is full-window, so the regime rule alone would route both calls to
+    # legacy and leave the row-blocked cache cold.
+    saved_legacy = os.environ.get("VLLM_MQA_LOGITS_LEGACY")
+    saved_bm = os.environ.get("VLLM_MQA_LOGITS_BM")
     try:
         os.environ["VLLM_MQA_LOGITS_LEGACY"] = "1"
+        os.environ.pop("VLLM_MQA_LOGITS_BM", None)
         fp8_mqa_logits_triton(q, (k, scales), weights, ks, ke)
-        os.environ["VLLM_MQA_LOGITS_LEGACY"] = "0"
+        os.environ.pop("VLLM_MQA_LOGITS_LEGACY", None)
+        os.environ["VLLM_MQA_LOGITS_BM"] = "1"
         fp8_mqa_logits_triton(q, (k, scales), weights, ks, ke)
     finally:
-        if saved is None:
-            os.environ.pop("VLLM_MQA_LOGITS_LEGACY", None)
-        else:
-            os.environ["VLLM_MQA_LOGITS_LEGACY"] = saved
+        for key, saved in (
+            ("VLLM_MQA_LOGITS_LEGACY", saved_legacy),
+            ("VLLM_MQA_LOGITS_BM", saved_bm),
+        ):
+            if saved is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = saved
 
 
 def warmup_fp8_paged_mqa_logits_triton(

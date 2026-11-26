@@ -59,14 +59,26 @@ def bench(label: str, M: int, N: int, window: int, reps: int, seed: int):
     ke = torch.full_like(ke, window)
     warmup_fp8_mqa_logits_triton(H, D, torch.device("cuda"))
 
-    os.environ["VLLM_MQA_LOGITS_LEGACY"] = "1"
-    t_legacy = timeit(
-        lambda: fp8_mqa_logits_triton(q, kv, w, ks, ke, clean_logits=False), reps
-    )
-    os.environ["VLLM_MQA_LOGITS_LEGACY"] = "0"
-    t_bm = timeit(
-        lambda: fp8_mqa_logits_triton(q, kv, w, ks, ke, clean_logits=False), reps
-    )
+    try:
+        os.environ["VLLM_MQA_LOGITS_LEGACY"] = "1"
+        os.environ.pop("VLLM_MQA_LOGITS_BM", None)
+        t_legacy = timeit(
+            lambda: fp8_mqa_logits_triton(
+                q, kv, w, ks, ke, clean_logits=False, max_seqlen_k=window
+            ),
+            reps,
+        )
+        os.environ.pop("VLLM_MQA_LOGITS_LEGACY", None)
+        os.environ["VLLM_MQA_LOGITS_BM"] = "1"
+        t_bm = timeit(
+            lambda: fp8_mqa_logits_triton(
+                q, kv, w, ks, ke, clean_logits=False, max_seqlen_k=window
+            ),
+            reps,
+        )
+    finally:
+        os.environ.pop("VLLM_MQA_LOGITS_LEGACY", None)
+        os.environ.pop("VLLM_MQA_LOGITS_BM", None)
     tflops = M * window * H * D * 2 / 1e12
     print(
         f"{label}: M={M} poolN={N} window={window} "
@@ -79,7 +91,24 @@ def bench(label: str, M: int, N: int, window: int, reps: int, seed: int):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reps", type=int, default=10)
+    parser.add_argument(
+        "--window-frac",
+        type=float,
+        help="sweep mode: one shape at window = frac * pool "
+        "(M=8192, N=111000) instead of the two named shapes",
+    )
     args = parser.parse_args()
+    if args.window_frac is not None:
+        frac = args.window_frac
+        bench(
+            f"frac-{frac:g}",
+            8192,
+            111_000,
+            max(1, int(111_000 * frac)),
+            args.reps,
+            seed=13,
+        )
+        return
     bench("full-pool", 8192, 111_000, 111_000, args.reps, seed=7)
     bench("serving-window", 8192, 111_000, 2560, args.reps, seed=11)
 
