@@ -5,7 +5,7 @@ Usage: glm_storm_analyzer.py <service.log> [--since HH:MM:SS] [--boot HH:MM:SS]
 Outputs: collapse windows (gen<20 tok/s, >=3 consecutive), deferral stats,
 storm intensity (max prompt tok/s per window), Running distribution.
 """
-import re, sys, collections
+import regex as re, sys, collections
 
 GIB = 1024 ** 3
 

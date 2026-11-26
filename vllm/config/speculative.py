@@ -61,9 +61,8 @@ def _propagate_rope_to_draft(target_hf_config: Any, draft_hf_config: Any) -> Non
     """
     tgt_tc = target_hf_config.get_text_config()
     drf_tc = draft_hf_config.get_text_config()
-    for attr in ("rope_parameters", "rope_scaling"):
-        if hasattr(tgt_tc, attr):
-            setattr(drf_tc, attr, getattr(tgt_tc, attr))
+    if hasattr(tgt_tc, "rope_parameters"):
+        drf_tc.rope_parameters = tgt_tc.rope_parameters
 
 
 # Positional-encoding keys the draft must share with the target (#58080).
