@@ -123,6 +123,11 @@ class SchedulerConfig:
     headroom opens, which flattens the defer->burst->storm cycle. `None`
     (default) keeps current behavior: no limit."""
 
+    pp_microbatch_min_tokens: int = Field(default=4096, ge=0)
+    """Pipeline parallelism only. Size prefill chunks at the uncached prefill
+    backlog / pp_size, but not below this value, so they fill every stage.
+    0 disables."""
+
     max_num_queued_reqs: int | None = Field(default=None, ge=0)
     """Maximum number of requests that can be in-flight (waiting or running)
     at the same time, or None for no limit. When the limit is reached, new
@@ -364,6 +369,7 @@ class SchedulerConfig:
             "max_num_inflight_kv_loads",
             "long_prefill_token_threshold",
             "long_prefill_token_threshold_adaptive",
+            "pp_microbatch_min_tokens",
             "max_num_queued_reqs",
             "max_num_queued_tokens",
             "max_new_admissions_per_step",
