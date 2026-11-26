@@ -107,7 +107,7 @@ validation, and data it took.
 ```bash
 docker run --gpus all --ipc=host -p 127.0.0.1:8000:8000 \
   -v /data/models:/models:ro \
-  ghcr.io/practical-inference/vllm-ampere-extended:v2026.10.1-ae.1 \
+  ghcr.io/practical-inference/vllm-ampere-extended:latest \
   --model /models/<model> --api-key "$VLLM_API_KEY"
 ```
 

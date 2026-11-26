@@ -9,7 +9,7 @@ For what the image contains and its tag policy, see [docker/ampere-image.md](../
 ```bash
 docker run --gpus all --ipc=host -p 127.0.0.1:8000:8000 \
   -v /data/models:/models:ro \
-  ghcr.io/practical-inference/vllm-ampere-extended:v2026.10.1-ae.1 \
+  ghcr.io/practical-inference/vllm-ampere-extended:latest \
   --model /models/qwen3.8-flash --api-key "$VLLM_API_KEY"
 ```
 
@@ -55,7 +55,7 @@ ExecStart=/usr/bin/docker run --rm --name vllm-ampere \
   -p 127.0.0.1:8000:8000 \
   --env-file /etc/vllm-ampere.env \
   -v /data/models:/models:ro \
-  ghcr.io/practical-inference/vllm-ampere-extended:v2026.10.1-ae.1 \
+  ghcr.io/practical-inference/vllm-ampere-extended:latest \
   --model /models/qwen3.8-flash \
   --max-model-len 262144 \
   --language-model-only \
@@ -103,7 +103,7 @@ exec docker run --rm --name vllm-ampere \
   -p 127.0.0.1:8000:8000 \
   --env-file /etc/vllm-ampere.env \
   -v /data/models:/models:ro \
-  ghcr.io/practical-inference/vllm-ampere-extended:v2026.10.1-ae.1 \
+  ghcr.io/practical-inference/vllm-ampere-extended:latest \
   --model /models/qwen3.8-flash \
   --max-model-len 262144 \
   --language-model-only \
