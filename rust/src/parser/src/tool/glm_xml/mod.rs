@@ -26,6 +26,10 @@ const ARG_KEY_START: &str = "<arg_key>";
 const ARG_KEY_END: &str = "</arg_key>";
 const ARG_VALUE_START: &str = "<arg_value>";
 const ARG_VALUE_END: &str = "</arg_value>";
+const INVOKE_START: &str = "<invoke name=\"";
+const INVOKE_END: &str = "</invoke>";
+const PARAMETER_START: &str = "<parameter name=\"";
+const PARAMETER_END: &str = "</parameter>";
 
 type GlmInput<'i> = Partial<&'i str>;
 
@@ -180,8 +184,9 @@ fn parse_text_event(input: &mut GlmInput<'_>, separator: Separator) -> ModalResu
     alt((
         literal(framed_start).value(GlmEvent::ToolCallStart),
         tool_call_start_event,
+        invoke_call_event,
         |input: &mut GlmInput<'_>| {
-            safe_text_len_mul(input, &[framed_start, TOOL_CALL_START])
+            safe_text_len_mul(input, &[framed_start, TOOL_CALL_START, INVOKE_START])
                 .map(|len| GlmEvent::Text { len })
         },
     ))
@@ -296,6 +301,53 @@ fn parse_parameter(input: &mut &str) -> ModalResult<(String, String)> {
         _: literal(ARG_VALUE_START),
         take_until(0.., ARG_VALUE_END),
         _: literal(ARG_VALUE_END),
+    )
+    .parse_next(input)?;
+
+    Ok((key.trim().to_string(), value.to_string()))
+}
+
+/// Parse a complete invoke-style tool call leaked as plain text.
+///
+/// GLM occasionally emits an agent-dialect `<invoke>` block instead of the
+/// template's `<tool_call>` region. A complete block is a recoverable call,
+/// so it is parsed like one instead of leaking as text, matching the
+/// stray-marker recovery philosophy (issue #60703). The body is captured
+/// whole before its parameters are parsed: once the open tag is complete the
+/// arm either matches or holds for more input, because a backtracking arm
+/// behind a stop-set marker would fail the whole stream.
+fn invoke_call_event(input: &mut GlmInput<'_>) -> ModalResult<GlmEvent> {
+    let (name, body) = seq!(
+        _: literal(INVOKE_START),
+        take_until(1.., "\""),
+        _: literal("\">"),
+        take_until(0.., INVOKE_END),
+        _: literal(INVOKE_END),
+    )
+    .parse_next(input)?;
+
+    Ok(GlmEvent::ToolCall {
+        leaked_prefix: String::new(),
+        name: name.to_string(),
+        raw_params: parse_invoke_parameters(body)?,
+    })
+}
+
+/// Parse invoke-style parameter key-value pairs from a complete body.
+fn parse_invoke_parameters(body: &str) -> ModalResult<Vec<(String, String)>> {
+    let mut input = body;
+    ws0.void().parse_next(&mut input)?;
+    repeat(0.., terminated(parse_invoke_parameter, ws0)).parse_next(&mut input)
+}
+
+/// Parse an invoke-style parameter key-value pair.
+fn parse_invoke_parameter(input: &mut &str) -> ModalResult<(String, String)> {
+    let (key, value) = seq!(
+        _: literal(PARAMETER_START),
+        take_until(1.., "\""),
+        _: literal("\">"),
+        take_until(0.., PARAMETER_END),
+        _: literal(PARAMETER_END),
     )
     .parse_next(input)?;
 
@@ -645,5 +697,114 @@ mod tests {
             serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
             json!({"content": format!("Document {start} usage")})
         );
+    }
+
+    // Invoke-style recovery: complete `<invoke>` blocks leaked as text are
+    // recovered as tool calls instead of reaching the user as prose.
+
+    #[test]
+    fn glm_recovers_leaked_invoke_style_tool_call() {
+        let invoke_start = concat!("<", "invoke name=\"");
+        let invoke_end = concat!("</", "invoke>");
+        let param_start = concat!("<", "parameter name=\"");
+        let param_end = concat!("</", "parameter>");
+        let command = "SR_TENANT_OK=1 uv run --project /home/columbo/source/emcare-case-lane-remediation python -m pytest /home/columbo/source/emcare-case-lane-remediation/tests/ -q 2>&1 | tail -4";
+        let text = format!(
+            "\n\n{invoke_start}bash\">\n{param_start}command\">{command}{param_end}\n{invoke_end}"
+        );
+        let tools = test_tools();
+
+        for mut parser in [
+            Glm45MoeToolParser::create(&tools, test_tokenizer()).unwrap(),
+            Glm47MoeToolParser::create(&tools, test_tokenizer()).unwrap(),
+        ] {
+            let output = parser.parse_complete(&text).unwrap();
+
+            assert_eq!(output.normal_text(), "\n\n");
+            assert_eq!(output.calls().len(), 1);
+            assert_eq!(output.calls()[0].name.as_deref(), Some("bash"));
+            assert_eq!(
+                serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
+                json!({"command": command})
+            );
+        }
+    }
+
+    #[test]
+    fn glm45_streaming_recovers_leaked_invoke_style_tool_call() {
+        let invoke_start = concat!("<", "invoke name=\"");
+        let invoke_end = concat!("</", "invoke>");
+        let param_start = concat!("<", "parameter name=\"");
+        let param_end = concat!("</", "parameter>");
+        let command = "SR_TENANT_OK=1 uv run --project /home/columbo/source/emcare-case-lane-remediation python -m pytest /home/columbo/source/emcare-case-lane-remediation/tests/ -q 2>&1 | tail -4";
+        let text = format!(
+            "\n\n{invoke_start}bash\">\n{param_start}command\">{command}{param_end}\n{invoke_end}"
+        );
+        let mut parser = Glm45MoeToolParser::new(&test_tools());
+
+        let streamed = collect_stream(&mut parser, &split_by_chars(&text, 13));
+
+        assert_eq!(streamed.normal_text(), "\n\n");
+        assert_eq!(streamed.calls().len(), 1);
+        assert_eq!(streamed.calls()[0].name.as_deref(), Some("bash"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&streamed.calls()[0].arguments).unwrap(),
+            json!({"command": command})
+        );
+    }
+
+    #[test]
+    fn glm45_invoke_style_unknown_tool_passes_through() {
+        let invoke_start = concat!("<", "invoke name=\"");
+        let invoke_end = concat!("</", "invoke>");
+        let param_start = concat!("<", "parameter name=\"");
+        let param_end = concat!("</", "parameter>");
+        let text = format!(
+            "{invoke_start}no_such_tool\">\n{param_start}city\">Paris{param_end}\n{invoke_end}"
+        );
+        let mut parser = Glm45MoeToolParser::new(&test_tools());
+
+        let output = parser.parse_complete(&text).unwrap();
+
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(output.calls()[0].name.as_deref(), Some("no_such_tool"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
+            json!({"city": "Paris"})
+        );
+    }
+
+    #[test]
+    fn glm45_finish_leaks_incomplete_invoke_block_as_text() {
+        let invoke_start = concat!("<", "invoke name=\"");
+        let param_start = concat!("<", "parameter name=\"");
+        let param_end = concat!("</", "parameter>");
+        let mut parser = Glm45MoeToolParser::new(&test_tools());
+
+        let output = parser
+            .parse_chunk(&format!(
+                "{invoke_start}bash\">\n{param_start}command\">ls{param_end}\n"
+            ))
+            .unwrap();
+
+        assert!(output.calls().is_empty());
+        let output = parser.finish().unwrap();
+
+        assert!(output.calls().is_empty());
+        assert!(output.normal_text().contains(concat!("<", "invoke")));
+    }
+
+    #[test]
+    fn glm45_recovers_invoke_block_without_parameters() {
+        let invoke_start = concat!("<", "invoke name=\"");
+        let invoke_end = concat!("</", "invoke>");
+        let text = format!("{invoke_start}bash\">abandoned{invoke_end}");
+        let mut parser = Glm45MoeToolParser::new(&test_tools());
+
+        let output = parser.parse_complete(&text).unwrap();
+
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(output.calls()[0].name.as_deref(), Some("bash"));
+        assert_eq!(output.calls()[0].arguments, "{}");
     }
 }
