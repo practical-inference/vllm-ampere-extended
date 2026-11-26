@@ -36,7 +36,7 @@ encode/dequant runs in Triton kernels, halving KV bytes vs bf16:
 ```bash
 docker run --gpus all --ipc=host -p 127.0.0.1:8000:8000 \
   -v /data/models:/models:ro \
-  ghcr.io/practical-inference/vllm-ampere-extended:v2026.10.1-ae.1 \
+  ghcr.io/practical-inference/vllm-ampere-extended:latest \
   --model /models/qwen3.8-flash \
   --kv-cache-dtype fp8 \
   --kv-cache-memory-bytes 11000000000 \
