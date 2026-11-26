@@ -4,7 +4,7 @@
 `main` = upstream `main` (nightly merge) + the commits below: 81 source commits (78 files changed, 6002 insertions(+), 426 deletions(-)).
 
 Diff base: upstream commit `54b5e7fa62` — the tip this tree last merged from origin. Reproduce at this commit with:
-`git log --no-merges 54b5e7fa62..0eb0e2ca2e -- vllm/ csrc/` and `git diff --stat 54b5e7fa62..0eb0e2ca2e -- vllm/ csrc/`.
+`git log --no-merges 54b5e7fa62..af94e5d69c -- vllm/ csrc/` and `git diff --stat 54b5e7fa62..af94e5d69c -- vllm/ csrc/`.
 
 Areas upstream does not ship for this hardware are what this distribution exists to carry; general fixes are contributed upstream first (see README). Regenerated automatically by the nightly integrate.
 
