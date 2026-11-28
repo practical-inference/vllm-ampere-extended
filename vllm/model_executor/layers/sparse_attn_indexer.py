@@ -1002,6 +1002,7 @@ def sparse_attn_indexer(
                                 cu_seqlen_ks[rows],
                                 cu_seqlen_ke[rows],
                                 clean_logits=False,
+                                max_seqlen_k=chunk.max_seqlen_k,
                             )
                             row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
                     num_rows = logits.shape[0]

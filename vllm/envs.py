@@ -1183,6 +1183,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # machinery — the switch must stay live after enable_envs_cache());
     # declared here for documentation. Default: off
     "VLLM_MQA_LOGITS_LEGACY": lambda: os.getenv("VLLM_MQA_LOGITS_LEGACY", "0") == "1",
+    # Force the row-blocked prefill schedule in fp8_mqa_logits_triton
+    # (wins for narrow windows; the default regime rule routes
+    # full-window calls to the legacy schedule). Same live-read contract
+    # as VLLM_MQA_LOGITS_LEGACY; LEGACY=1 takes precedence. Default: off
+    "VLLM_MQA_LOGITS_BM": lambda: os.getenv("VLLM_MQA_LOGITS_BM", "0") == "1",
     # KV context length each adaptive-verification profiling request pretends to
     # carry, so the profiled step reads a realistic amount of cache.
     # Raise it for long-context deployments, where step cost is dominated by
