@@ -3,8 +3,8 @@
 
 `main` = upstream `main` (nightly merge) + the commits below: 81 source commits (78 files changed, 6005 insertions(+), 430 deletions(-)).
 
-Diff base: upstream commit `87d2ad0e7e` — the tip this tree last merged from origin. Reproduce at this commit with:
-`git log --no-merges 87d2ad0e7e..f3d0bfec19 -- vllm/ csrc/` and `git diff --stat 87d2ad0e7e..f3d0bfec19 -- vllm/ csrc/`.
+Diff base: upstream commit `740a766278` — the tip this tree last merged from origin. Reproduce at this commit with:
+`git log --no-merges 740a766278..2046f2dc05 -- vllm/ csrc/` and `git diff --stat 740a766278..2046f2dc05 -- vllm/ csrc/`.
 
 Areas upstream does not ship for this hardware are what this distribution exists to carry; general fixes are contributed upstream first (see README). Regenerated automatically by the nightly integrate.
 
