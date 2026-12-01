@@ -2411,6 +2411,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             pending_aux_output=pending_aux_output,
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
+            take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
         )
         # The next execute_model waits on this event before its own work.
         self._pending_output_copy_event = async_output.copy_event
