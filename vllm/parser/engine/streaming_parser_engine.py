@@ -699,6 +699,7 @@ class StreamingParserEngine:
             self._args_safe_end = 0
             if self.config.tool_call_body_collection is not None:
                 self._reset_json_collection_state()
+            self._reset_code_context()
 
         return events
 
@@ -821,6 +822,7 @@ class StreamingParserEngine:
         if ch == "]":
             self.state = ParserState.CONTENT
             self._reset_json_collection_state()
+            self._reset_code_context()
             return []
         return self._bail_json_collection_to_content(ch)
 
@@ -876,4 +878,5 @@ class StreamingParserEngine:
         # A malformed outer frame returns the remaining text to normal content.
         self.state = ParserState.CONTENT
         self._reset_json_collection_state()
+        self._reset_code_context()
         return self._emit_for_state(ch)
