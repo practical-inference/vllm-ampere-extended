@@ -339,10 +339,10 @@ class TestLiteralCallEndInsideValue:
             THINK_END
             + TOOL_CALL_START
             + "Write\n"
-            + "@AK@file_path@AKE@@AV@/repo/app.py@AVE@\n"
-            + "@AK@content@AKE@@AV@"
+            + "@AK@file_path@/AK@@AV@/repo/app.py@/AV@\n"
+            + "@AK@content@/AK@@AV@"
             + marker_value
-            + "@AVE@\n"
+            + "@/AV@\n"
             + TOOL_CALL_END
         )
         for a, b in [
@@ -351,9 +351,9 @@ class TestLiteralCallEndInsideValue:
             pass
         text = (
             text.replace("@AK@", chr(60) + "arg_key" + chr(62))
-            .replace("@AKE@", chr(60) + "/arg_key" + chr(62))
+            .replace("@/AK@", chr(60) + "/arg_key" + chr(62))
             .replace("@AV@", chr(60) + "arg_value" + chr(62))
-            .replace("@AVE@", chr(60) + "/arg_value" + chr(62))
+            .replace("@/AV@", chr(60) + "/arg_value" + chr(62))
         )
 
         streamed = _stream_arguments(parser, mock_request, _pieces(text, 5))
