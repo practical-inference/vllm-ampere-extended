@@ -1,17 +1,17 @@
 <!-- markdownlint-disable MD060 -->
 # Delta vs upstream vLLM
 
-`main` = upstream `main` (nightly merge) + the commits below: 80 source commits (78 files changed, 6003 insertions(+), 426 deletions(-)).
+`main` = upstream `main` (nightly merge) + the commits below: 81 source commits (78 files changed, 6005 insertions(+), 430 deletions(-)).
 
-Diff base: upstream commit `b321d66fc8` — the tip this tree last merged from origin. Reproduce at this commit with:
-`git log --no-merges b321d66fc8..1eb3fa8983 -- vllm/ csrc/` and `git diff --stat b321d66fc8..1eb3fa8983 -- vllm/ csrc/`.
+Diff base: upstream commit `203b1554d0` — the tip this tree last merged from origin. Reproduce at this commit with:
+`git log --no-merges 203b1554d0..b36e6c675e -- vllm/ csrc/` and `git diff --stat 203b1554d0..b36e6c675e -- vllm/ csrc/`.
 
 Areas upstream does not ship for this hardware are what this distribution exists to carry; general fixes are contributed upstream first (see README). Regenerated automatically by the nightly integrate.
 
 | Area | Commits |
 |---|---|
 | general fixes | 36 |
-| spec-decode fixes | 15 |
+| spec-decode fixes | 16 |
 | model bring-up (GLM5Next / Qwen4Exp / DSV41) | 10 |
 | sparse attention (TRITON_MLA_SPARSE) | 7 |
 | KV-cache / offload fixes | 5 |
@@ -23,6 +23,7 @@ Areas upstream does not ship for this hardware are what this distribution exists
 
 <details><summary>Full commit list</summary>
 
+- fix: complete the rope_parameters migration + forbidden-strings compliance on next (0eb0e2ca2e)
 - [Parser][glm47] Free-text arg values run to their closing tag (aad244b60d)
 - [Bugfix] Count past-cap any-order tool grammars (080f700535)
 - Revert "[Bugfix] Pin key order past the required-preserving permutation cap" (7bde5ae0ae)

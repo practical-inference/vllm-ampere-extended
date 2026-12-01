@@ -12,7 +12,7 @@ from pydantic import Field, SkipValidation, field_validator, model_validator
 
 from vllm.config import LoadConfig
 from vllm.config.cache import CacheDType
-from vllm.config.kernel import MoEBackend
+from vllm.config.kernel import MoEBackend, validate_moe_backend
 from vllm.config.model import HfOverrides, ModelConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.config.utils import (
@@ -61,9 +61,8 @@ def _propagate_rope_to_draft(target_hf_config: Any, draft_hf_config: Any) -> Non
     """
     tgt_tc = target_hf_config.get_text_config()
     drf_tc = draft_hf_config.get_text_config()
-    for attr in ("rope_parameters", "rope_scaling"):
-        if hasattr(tgt_tc, attr):
-            setattr(drf_tc, attr, getattr(tgt_tc, attr))
+    if hasattr(tgt_tc, "rope_parameters"):
+        drf_tc.rope_parameters = tgt_tc.rope_parameters
 
 
 # Positional-encoding keys the draft must share with the target (#58080).
@@ -545,8 +544,9 @@ class SpeculativeConfig:
     # Advanced control
     draft_lm_head_quantization: Literal["fp8", "nvfp4"] | None = None
     """Quantize the drafter's copy of a target lm_head it shares (EAGLE, MTP
-    and DeepSeek-V4/V4.1 DSpark). "fp8" uses per-row weight and per-token
-    activation scales on the platform's FP8 linear kernel; "nvfp4" is
+    and DeepSeek-V4/V4.1 DSpark), or, with "fp8", the Muse Spark DSpark
+    drafter's own lm_head and Markov head on ROCm. "fp8" uses per-row weight
+    and per-token activation scales on the platform's FP8 linear kernel; "nvfp4" is
     weight-only on the platform's W4A16 kernel. The target verifies with its
     own head, so only the acceptance length can change."""
     use_local_argmax_reduction: bool = False
@@ -2062,6 +2062,13 @@ class SpeculativeConfig:
                 sub_config = replace(getattr(vllm_config, config_name), **{dst: value})
                 vllm_config = replace(vllm_config, **{config_name: sub_config})
         return self.apply_draft_eplb_overrides(vllm_config)
+
+    @field_validator("moe_backend")
+    @classmethod
+    def _validate_moe_backend(cls, value: str | None) -> str | None:
+        if value is not None:
+            validate_moe_backend(value)
+        return value
 
     @field_validator("method")
     @classmethod
