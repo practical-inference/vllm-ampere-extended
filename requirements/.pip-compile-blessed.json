@@ -1,8 +1,10 @@
 {
   "requirements/docs.txt": "8ec19661625095b185dd45dbf0a5fe059cb0d7bc1a97a814d15740c2554e41e7",
-  "requirements/test/cpu.txt": "ce4227c6968bc486e6dac243eb4df21f011f908341c6fcccedd3aa27d8399569",
-  "requirements/test/cuda.txt": "3bdbe7f8f121ce2413ae9c08d14b48920c5d3aba6d82fe64d44056d1e4f31dee",
-  "requirements/test/kv_connectors_cuda.txt": "00eb4c4afaecf01230205906410d6fedafea20946fc42b82ee5f34ad3c3d6d28",
-  "requirements/test/rocm.txt": "d57d86d0f9a71e13c0111c7ce232ec135dc740829fa8850260e9b2d24a23df07",
-  "requirements/test/xpu.txt": "e29631bf43b775f5e50522e5f637660513970214559c606f828ae4cb33a07cf9"
+  "requirements/test/cpu.txt": "b85b9b064951a3429b212b70289de19be88215623eda391db542ea555077ee3d",
+  "requirements/test/cuda.txt": "6d0ee26ad84fb4e4db5617bd3e3cbdcab4e6d86bbdf6985e45e8d7663ebf20d5",
+  "requirements/test/kv_connectors_cuda.txt": "3290a06925759d680a25ba4cc3a76ea2a0d8b76216341c4f58b46212fc816616",
+  "requirements/test/quantization_deps_cuda.txt": "7d83c0467f3b7777a16cf8d069b60f7fa62b51b2f15d348acabee7f4902c3db8",
+  "requirements/test/quantization_deps_rocm.txt": "81f5fdd93981c0d6576912a2c58bec7737e1592a7b3aba2270f7c86ef3a2eeef",
+  "requirements/test/rocm.txt": "c028f71dbc7b386b672793f57f2a0d7595c646f48f5fd389d025daff3c20e71d",
+  "requirements/test/xpu.txt": "a00748e945a8d6404f1c630393c21c408b9c4dda78892da5cbffc561e790f0a7"
 }

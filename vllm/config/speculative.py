@@ -1611,10 +1611,7 @@ class SpeculativeConfig:
         # rotary cache while yarn 2x let the target run to 524288, and any
         # request past 262144 device-asserted in the drafter's position-indexed
         # cache lookup (vectorized_gather_kernel OOB, 2026-11-13 cold-load kill).
-        if (
-            self.draft_model_config is not None
-            and self.target_model_config is not None
-        ):
+        if self.draft_model_config is not None and self.target_model_config is not None:
             _propagate_rope_to_draft(
                 self.target_model_config.hf_config,
                 self.draft_model_config.hf_config,

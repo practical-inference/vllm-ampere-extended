@@ -492,6 +492,7 @@ def sparse_attn_indexer_kpool(
                     chunk.cu_seqlen_ks,
                     chunk.cu_seqlen_ke,
                     clean_logits=False,
+                    max_seqlen_k=chunk.max_seqlen_k,
                 )
                 row_ends = chunk.cu_seqlen_ke - chunk.cu_seqlen_ks
 
