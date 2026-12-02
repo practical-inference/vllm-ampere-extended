@@ -1,21 +1,22 @@
 <!-- markdownlint-disable MD060 -->
 # Delta vs upstream vLLM
 
-`main` = upstream `main` (nightly merge) + the commits below: 81 source commits (78 files changed, 6005 insertions(+), 430 deletions(-)).
+`main` = upstream `main` (nightly merge) + the commits below: 92 source commits (80 files changed, 6592 insertions(+), 473 deletions(-)).
 
-Diff base: upstream commit `203b1554d0` — the tip this tree last merged from origin. Reproduce at this commit with:
-`git log --no-merges 203b1554d0..b36e6c675e -- vllm/ csrc/` and `git diff --stat 203b1554d0..b36e6c675e -- vllm/ csrc/`.
+Diff base: upstream commit `05a3fd73f9` — the tip this tree last merged from origin. Reproduce at this commit with:
+`git log --no-merges 05a3fd73f9..fcb7799eca -- vllm/ csrc/` and `git diff --stat 05a3fd73f9..fcb7799eca -- vllm/ csrc/`.
 
 Areas upstream does not ship for this hardware are what this distribution exists to carry; general fixes are contributed upstream first (see README). Regenerated automatically by the nightly integrate.
 
 | Area | Commits |
 |---|---|
-| general fixes | 36 |
+| general fixes | 44 |
 | spec-decode fixes | 16 |
 | model bring-up (GLM5Next / Qwen4Exp / DSV41) | 10 |
-| sparse attention (TRITON_MLA_SPARSE) | 7 |
+| sparse attention (TRITON_MLA_SPARSE) | 9 |
 | KV-cache / offload fixes | 5 |
 | fork delta (squash: spec-decode fixes + KV-cache / offload fixes) | 3 |
+| fork delta (squash: model bring-up (GLM5Next / Qwen4Exp / DSV41) + spec-decode fixes + KV-cache / offload fixes) | 1 |
 | fork delta (squash: sparse attention (TRITON_MLA_SPARSE) + model bring-up (GLM5Next / Qwen4Exp / DSV41) + spec-decode fixes + KV-cache / offload fixes) | 1 |
 | fork delta (squash: sparse attention (TRITON_MLA_SPARSE) + KV-cache / offload fixes) | 1 |
 | fork delta (squash: sparse attention (TRITON_MLA_SPARSE) + spec-decode fixes) | 1 |
@@ -23,7 +24,18 @@ Areas upstream does not ship for this hardware are what this distribution exists
 
 <details><summary>Full commit list</summary>
 
+- [Fix][Parser] Emit unknown tool names instead of dropping the turn (glm47, minimax_m2) (7639e43d40)
+- [Bugfix][Parser] Hold GLM-4.7 tool openers in plain prose for lookahead (96f73bf320)
+- [Parser] reset markdown code-context alongside _reset_json_collection_state (05a4512d81)
+- [Bugfix][Parser] Keep the reasoning gate ended at a quoted GLM think opener (7316bbc9ee)
+- [Bugfix][Parser] Honor GLM think delimiters only in the envelope position (e8205b57e3)
+- [Bugfix][Parser] Treat tool-call markers inside markdown code as literal (glm47) (291d7fe109)
+- [Parser][glm47] Free-text arg values run to their closing tag (0e18aa84db)
+- [Perf][Parser] Find GLM-4.7 tool-call arguments in linear time (#69637) (f26b9f2c93)
+- fix: pre-commit all-files compliance (WORKORDERS carve-out + rope_parameters migration) (0d74656620)
 - fix: complete the rope_parameters migration + forbidden-strings compliance on next (0eb0e2ca2e)
+- [Kernel] Scope the fp8 indexer row-blocked default to sub-pool windows (b829fa9677)
+- [Kernel] Env-tunable sparse-MLA dedup dispatch + row-blocked fp8 indexer prefill schedule (8c28931300)
 - [Parser][glm47] Free-text arg values run to their closing tag (aad244b60d)
 - [Bugfix] Count past-cap any-order tool grammars (080f700535)
 - Revert "[Bugfix] Pin key order past the required-preserving permutation cap" (7bde5ae0ae)

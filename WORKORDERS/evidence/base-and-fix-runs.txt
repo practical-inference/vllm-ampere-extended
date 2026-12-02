@@ -1,0 +1,25 @@
+GLM-4.7 truncation slice — test_glm47_unclosed_leak.py (8 tests)
+================================================================
+
+--- 2026-11-28 (original evidence session) ---
+BASE 162277e73f (upstream main of the day):
+  4 failed, 4 passed in 0.19s
+  FAILED: test_rejected_before_accepted_mixed_turn_leaks
+          test_reasoning_then_unclosed_region_leaks
+          (+ test_truncated_invalid_name_leaks_to_content,
+             test_closed_rejected_name_leaks — see prefix-run log)
+TODAY 63bcaee474 + FIX:
+  8 passed in 0.17s
+
+--- 2026-12-01 (re-verification on current upstream main) ---
+BASELINE clean upstream main 1e4feadd1e15 (test file dropped in, no fix):
+  4 failed, 4 passed in 0.20s
+  FAILED: test_truncated_invalid_name_leaks_to_content
+          test_closed_rejected_name_leaks
+          test_rejected_before_accepted_mixed_turn_leaks
+          test_reasoning_then_unclosed_region_leaks
+  (same failure set as 63bcaee474 — upstream drift did not change the bug)
+
+FIX run: branch fix/glm47-unclosed-leak = upstream-main 1e4feadd1e15
+         + 07ddb5685a (cherry-pick of 1e4d7da226 / next ddbfd295d6):
+  8 passed in 0.17s

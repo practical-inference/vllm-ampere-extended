@@ -1,0 +1,26 @@
+minimax_m2 coverage of the truncation fix (workorder glm47-67684 item 3)
+=========================================================================
+Method: shiv2077's #67684 repro harness (mock tokenizer from
+tests/parser/engine/test_minimax_m2.py), adapted to the TRUNCATION
+family: truncated + INVALID name (the swallow case — valid-name
+truncation registers the call on both base and fix, no empty turn).
+Probes run as throwaway scripts in the vllm-upstream-pr worktree;
+probe file deleted after the run (not part of the PR branch).
+
+Text: '<minimax:tool_call><invoke name="img_gen"><parameter name="prompt">a cat'
+(img_gen not in request tools; generation cut before </invoke></minimax:tool_call>)
+
+--- BASELINE clean upstream main 1e4feadd1e15 (2026-12-01) ---
+non-streaming: tools_called=False, tool_calls=[], content=None   ← whole turn swallowed
+streaming (parse_delta, finished=True on last chunk): joined content ''  ← swallowed
+
+--- FIX branch fix/glm47-unclosed-leak (1e4feadd1e15 + 07ddb5685a) ---
+non-streaming: tools_called=False, tool_calls=[],
+               content='<minimax:tool_call>img_gen<parameter name="prompt">a cat'  ← leaked
+streaming: joined content '<minimax:tool_call>img_gen<parameter name="prompt">a cat'  ← leaked
+
+Conclusion: the engine-level leak (parser_engine.py TOOL_CALL_END guard +
+streaming _tool_text_swallowed) is parser-agnostic — minimax_m2 gets the
+same recovery. One fix, two parsers benefit. Say so in the upstream PR
+description. (The REJECTED-NAME slice — closed call, unknown name — is
+NOT touched by this fix and remains #67797's subject.)

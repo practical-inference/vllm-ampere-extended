@@ -180,7 +180,10 @@ def test_extract_tool_calls_coerces_schema_types():
     }
 
 
-def test_extract_zero_argument_tool_call_with_glm45_newline_format():
+def test_zero_argument_tool_call_with_glm45_newline_format_stays_literal():
+    # The close-only empty pattern is byte-identical to a prose
+    # quotation; the lookahead cancels it to literal text regardless of
+    # the name (zero-arg tradeoff, shared glm45/glm47 parser).
     tools = _tools()
     parser = _parser(tools)
 
@@ -189,9 +192,8 @@ def test_extract_zero_argument_tool_call_with_glm45_newline_format():
         request=_request(tools),
     )
 
-    assert extracted.tools_called
-    assert extracted.tool_calls[0].function.name == "get_time"
-    assert json.loads(extracted.tool_calls[0].function.arguments) == {}
+    assert not extracted.tools_called
+    assert extracted.content == "<tool_call>get_time\n</tool_call>"
 
 
 def test_streaming_tool_call_with_glm45_newline_format():
