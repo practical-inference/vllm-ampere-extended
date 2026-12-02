@@ -326,10 +326,6 @@ class TestStreamedToolArguments:
     def test_value_extender_stops_at_split_value_end(self):
         extend = _glm47_arg_value_extender("<arg_key>k</arg_key><arg_value>x")
         assert extend is not None
-
-    def test_value_extender_stops_at_split_value_end(self):
-        extend = _glm47_arg_value_extender("<arg_key>k</arg_key><arg_value>x")
-        assert extend is not None
         assert [extend(d) for d in ['a"\n', "</arg_", "value>"]] == [
             'a\\"\\n',
             "</arg_",
