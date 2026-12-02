@@ -595,9 +595,9 @@ class TestToolStartLookaheadInPlainProse:
                     events_stream.append(tc.function.arguments)
 
         # The engine emits arg deltas for the quoted call. The visible
-        # API result is filtered downstream by validate_tool_names
-        # ("bash" is absent from the request's tool list); this
-        # assertion pins the engine-level event stream, which still
+        # API result carries it as an unknown-tool call ("bash" is
+        # absent from the request's tool list); this assertion pins the
+        # engine-level event stream, which still
         # carries the phantom call.
         assert len(events_stream) >= 1
 
@@ -624,9 +624,9 @@ class TestToolStartLookaheadInPlainProse:
         # The hard case — `<tool_call>name</tool_call>` is byte-identical
         # to a real empty call and to a quoted example. The lookahead
         # trades the (rare) empty-call form away to catch the quote.
-        # Empty real calls cancel by design; the dropped call has no args
-        # to misroute, and validate_tool_names would have refused it
-        # against the request's tool list anyway.
+        # Empty real calls cancel by design; the cancelled pattern has
+        # no args to misroute and never becomes a tool event, so name
+        # validation cannot affect it.
         text = THINK_END + "for instance: " + TOOL_CALL_START + "hello" + TOOL_CALL_END
         result = parser.extract_tool_calls(text, mock_request)
 
@@ -648,8 +648,8 @@ class TestToolStartLookaheadInPlainProse:
 
     def test_lookahead_disabled_preserves_old_behavior(self, mock_request):
         # Without the flag the prose-position case parses as a real call
-        # (validate_tool_names drops it because "bash" is not a registered
-        # tool here, but the events stream still emits TOOL_CALL_START).
+        # ("bash" is not a registered tool here, so it surfaces as an
+        # unknown-tool call; the events stream still emits TOOL_CALL_START).
         from dataclasses import replace
 
         from vllm.parser.glm47_moe import glm47_moe_config
@@ -670,8 +670,8 @@ class TestToolStartLookaheadInPlainProse:
             if delta and delta.tool_calls:
                 events_log.extend(delta.tool_calls)
         # Flag off → old behaviour: an event was emitted for the tool,
-        # even though the name is unknown and the call gets dropped by
-        # validate_tool_names downstream.
+        # even though the name is unknown (it surfaces as an unknown-tool
+        # call in the visible result).
         assert len(events_log) >= 1
 
     def test_budget_exhaustion_cancels_long_prose_hold(self, mock_request):
@@ -736,3 +736,48 @@ class TestToolStartLookaheadInPlainProse:
 
         assert len(result.tool_calls) == 1
         assert result.tool_calls[0].function.name == "bash"
+
+    def test_unknown_name_call_is_emitted_not_dropped(self, parser, mock_request):
+        # validate_tool_names=False (#67684): an unknown-name call
+        # surfaces as a structured unknown-tool call instead of a
+        # silently dropped, empty turn.
+        text = THINK_END + self._call(name="unknown_tool")
+        result = parser.extract_tool_calls(text, mock_request)
+
+        assert result.tools_called
+        assert result.tool_calls[0].function.name == "unknown_tool"
+
+    def test_quoted_empty_pattern_stays_literal_with_unknown_names(
+        self, parser, mock_request
+    ):
+        # Interaction pin: the lookahead's close-only cancel is
+        # independent of name validation — cancelled patterns never
+        # become tool events, so the flip cannot turn them into calls.
+        text = (
+            THINK_END
+            + "for instance the literal markup is: "
+            + TOOL_CALL_START
+            + "unknown_tool"
+            + TOOL_CALL_END
+            + " and that's the whole example"
+        )
+        result = parser.extract_tool_calls(text, mock_request)
+
+        assert result.tool_calls == []
+        assert TOOL_CALL_START in (result.content or "")
+
+    def test_quoted_with_args_surfaces_as_unknown_call(self, parser, mock_request):
+        # The documented residual: a quoted call WITH arguments is
+        # byte-identical to a real call, so the lookahead commits it;
+        # with validation off it surfaces as a visible unknown-tool
+        # call rather than a silent swallow.
+        text = (
+            THINK_END
+            + "the wire format looks like: "
+            + self._call(name="not_a_registered_tool")
+            + " in the docs"
+        )
+        result = parser.extract_tool_calls(text, mock_request)
+
+        assert result.tools_called
+        assert result.tool_calls[0].function.name == "not_a_registered_tool"

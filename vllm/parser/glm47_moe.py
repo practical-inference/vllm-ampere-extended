@@ -292,7 +292,10 @@ def glm47_moe_config(thinking: bool = True) -> ParserEngineConfig:
         arg_value_extender=_glm47_arg_value_extender,
         stream_arg_deltas=True,
         tool_args_json=False,
-        validate_tool_names=True,
+        # Unknown names surface as structured unknown-tool calls so the
+        # client can return a tool-not-found observation instead of an
+        # empty turn (agent clients loop on silence; #67684).
+        validate_tool_names=False,
         # THINK_START quoted in content does not reopen the reasoning gate.
         reasoning_start_reopens=False,
         # GLM-5.3 emits the call marker as one ordinary-vocab token even when

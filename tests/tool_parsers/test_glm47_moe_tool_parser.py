@@ -176,6 +176,29 @@ class TestGlm47ExtractToolCalls:
         assert not r.tools_called
         assert r.content == out
 
+    def test_unknown_tool_name_emitted(self, glm47_tool_parser, mock_request):
+        # validate_tool_names=False: an unknown name surfaces as a
+        # structured unknown-tool call (client returns tool-not-found to
+        # the model) instead of a dropped, empty turn (#67684).
+        out = "<tool_call>unknown_tool<arg_key>city</arg_key><arg_value>Tokyo</arg_value></tool_call>"
+        r = glm47_tool_parser.extract_tool_calls(out, request=mock_request)
+        assert r.tools_called
+        assert r.tool_calls[0].function.name == "unknown_tool"
+        assert json.loads(r.tool_calls[0].function.arguments) == {"city": "Tokyo"}
+        assert r.content is None
+
+    def test_unknown_tool_name_zero_args_stays_literal(
+        self, glm47_tool_parser, mock_request
+    ):
+        # Divergence from #67797 (their base has no lookahead): the
+        # close-only empty pattern is byte-identical to a prose quotation,
+        # so tool_start_lookahead cancels it to literal text regardless
+        # of the name. Only calls with arguments surface.
+        out = "<tool_call>unknown_zero_arg_tool</tool_call>"
+        r = glm47_tool_parser.extract_tool_calls(out, request=mock_request)
+        assert not r.tools_called
+        assert r.content == out
+
     def test_multiple(self, glm47_tool_parser, mock_request):
         out = (
             "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Beijing</arg_value></tool_call>"
