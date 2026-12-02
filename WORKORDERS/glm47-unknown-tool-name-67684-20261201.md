@@ -88,8 +88,8 @@ content at the parser engine's TOOL_CALL_END guard, + streaming twin,
 ## Evidence on record
 
 - `~/.pr-drafts/evidence/glm47-truncation-evidence/` (vllm-nightly):
-  `prefix-run-63bcaee474.log` (4 failed / 4 passed on upstream main),
-  `base-and-fix-runs.log` (8/8 with the engine patch).
+  `WORKORDERS/evidence/prefix-run-63bcaee474.txt` (4 failed / 4 passed on upstream main),
+  `WORKORDERS/evidence/base-and-fix-runs.txt` (8/8 with the engine patch).
 - Issue #67684 thread: reporter's CPU-only parser repro + token-level
   evidence; shiv2077's minimax repro; Pento95's inkling data.
 - Wheel verification (2026-12-01): deployed wheel parser_engine.py
@@ -119,7 +119,7 @@ content at the parser engine's TOOL_CALL_END guard, + streaming twin,
       review pipeline (smell findings 4.1/6.1/7.1 addressed 12-01)
 - [x] minimax_m2 verified against the engine patch (repro from #67684)
       — engine-level leak covers minimax on both paths; A/B in
-      .pr-drafts/evidence/glm47-truncation-evidence/minimax-coverage-ab.log
+      WORKORDERS/evidence/minimax-coverage-ab.txt
 - [ ] 11-28 comment HTML-metadata leak edited out (gate + review tier)
       — edit draft glm47-67684-comment-edit prepared (pure 5-line head
       deletion, before/after captured); awaiting pipeline + owner
