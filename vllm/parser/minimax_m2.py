@@ -243,7 +243,10 @@ def minimax_m2_config() -> ParserEngineConfig:
         arg_value_extender=_minimax_m2_arg_value_extender,
         stream_arg_deltas=True,
         tool_args_json=False,
-        validate_tool_names=True,
+        # Unknown names surface as structured unknown-tool calls so the
+        # client can return a tool-not-found observation instead of an
+        # empty turn (agent clients loop on silence; #67684).
+        validate_tool_names=False,
     )
 
 

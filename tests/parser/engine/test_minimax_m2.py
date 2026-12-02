@@ -128,7 +128,10 @@ class TestNonStreaming:
             "include_hourly": True,
         }
 
-    def test_invalid_tool_name_is_rejected(self, mock_tokenizer, mock_request):
+    def test_invalid_tool_name_is_emitted(self, mock_tokenizer, mock_request):
+        # validate_tool_names=False (#67684): an unknown name surfaces as
+        # a structured unknown-tool call so the client can return a
+        # tool-not-found observation instead of an empty turn.
         tools = make_tools("search")
         parser = MinimaxM2Parser(mock_tokenizer)
         mock_request.tools = tools
@@ -140,10 +143,13 @@ class TestNonStreaming:
             mock_request,
         )
 
-        assert result.tools_called is False
-        assert result.tool_calls == []
+        assert result.tools_called is True
+        assert result.tool_calls[0].function.name == "img_gen"
+        assert json.loads(result.tool_calls[0].function.arguments) == {
+            "prompt": "a cat"
+        }
 
-    def test_mixed_tool_names_only_return_valid(self, mock_tokenizer, mock_request):
+    def test_mixed_tool_names_both_emitted(self, mock_tokenizer, mock_request):
         tools = make_tools("search")
         parser = MinimaxM2Parser(mock_tokenizer)
         mock_request.tools = tools
@@ -157,10 +163,12 @@ class TestNonStreaming:
         )
 
         assert result.tools_called is True
-        assert [tc.function.name for tc in result.tool_calls] == ["search"]
-        assert json.loads(result.tool_calls[0].function.arguments) == {
-            "query": "news",
-        }
+        assert [tc.function.name for tc in result.tool_calls] == [
+            "img_gen",
+            "search",
+        ]
+        assert json.loads(result.tool_calls[0].function.arguments) == {"prompt": "cat"}
+        assert json.loads(result.tool_calls[1].function.arguments) == {"query": "news"}
 
 
 class TestStreaming:
@@ -220,9 +228,7 @@ class TestStreaming:
             "city": "Seattle",
         }
 
-    def test_streaming_invalid_tool_name_is_rejected(
-        self, mock_tokenizer, mock_request
-    ):
+    def test_streaming_invalid_tool_name_is_emitted(self, mock_tokenizer, mock_request):
         tools = make_tools("search")
         parser = MinimaxM2Parser(mock_tokenizer)
         mock_request.tools = tools
@@ -238,8 +244,8 @@ class TestStreaming:
             ],
         )
 
-        assert collect_function_name(results) is None
-        assert collect_tool_arguments(results) == ""
+        assert collect_function_name(results) == "img_gen"
+        assert json.loads(collect_tool_arguments(results)) == {"prompt": "cat"}
 
 
 WRITE_CALL_HEAD = (
