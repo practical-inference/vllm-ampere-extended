@@ -34,6 +34,7 @@ from xgrammar.structural_tag import (
     TriggeredTagsFormat,
 )
 
+from vllm import envs
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
     ChatCompletionToolsParam,
@@ -1164,12 +1165,28 @@ def get_glm_4_7_structural_tag(
         else _glm_4_7_tool_tag(tool)
         for tool in function_tools
     ]
-    if tool_choice == "auto":
+    if tool_choice == "auto" and not envs.VLLM_GLM47_CONSTRAIN_PROSE:
         # Keep the trigger itself out of the excludes so tag dispatch works.
         suffix_tag: Any = TriggeredTagsFormat(
             triggers=["<tool_call>"],
             tags=tags,
             excludes=[e for e in _GLM_4_7_VALUE_EXCLUDES if e != "<tool_call>"],
+        )
+    elif tool_choice == "auto":
+        # Marker-forbidden prose: free text may never contain the call
+        # opener, so a quotation of the wire format is ungenerable and the
+        # close-only/quoted-with-args ambiguities disappear at generation
+        # time. Calls come only from the tag block (zero or more).
+        suffix_tag = SequenceFormat(
+            elements=[
+                AnyTextFormat(excludes=_GLM_4_7_VALUE_EXCLUDES),
+                TagsWithSeparatorFormat(
+                    tags=tags,
+                    separator="",
+                    at_least_one=False,
+                    stop_after_first=False,
+                ),
+            ]
         )
     else:
         suffix_tag = TagsWithSeparatorFormat(

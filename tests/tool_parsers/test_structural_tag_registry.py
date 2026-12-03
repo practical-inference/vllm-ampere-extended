@@ -2393,6 +2393,70 @@ def test_parallel_tool_calls_default_keeps_grammar_unlimited(
     assert _is_grammar_accept_string(grammar, prefix + call * 2 + suffix)
 
 
+def test_glm47_auto_constrain_prose_forbids_marker_in_prose(sample_tools):
+    # VLLM_GLM47_CONSTRAIN_PROSE (default on): the auto grammar's free-text
+    # regions exclude the call opener, so a quotation of the wire format is
+    # ungenerable - the quoted-with-args residual closes at generation time.
+    request = ChatCompletionRequest(
+        model="m",
+        messages=[],
+        tools=[t.model_dump() for t in sample_tools],
+        tool_choice="auto",
+    )
+
+    grammar = _tool_calling_grammar("glm47", sample_tools, request)
+    assert grammar is not None
+
+    lt, gt = chr(60), chr(62)
+    call = (
+        lt
+        + "tool_call"
+        + gt
+        + "get_weather"
+        + lt
+        + "arg_key"
+        + gt
+        + "city"
+        + lt
+        + "/arg_key"
+        + gt
+        + lt
+        + "arg_value"
+        + gt
+        + "Paris"
+        + lt
+        + "/arg_value"
+        + gt
+        + lt
+        + "/tool_call"
+        + gt
+    )
+    assert _is_grammar_accept_string(grammar, call)
+    assert _is_grammar_accept_string(grammar, "Let me check. " + call)
+    # The marker cannot appear in prose: a quoted call (with or without
+    # args) is ungenerable.
+    assert not _is_grammar_accept_string(grammar, "quoted: " + call + " in the docs")
+
+    # Knob off restores the trigger grammar (marker allowed in prose).
+    # Fresh request: adjust_request mutates (sets structured_outputs).
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(envs, "VLLM_GLM47_CONSTRAIN_PROSE", False)
+    try:
+        request_off = ChatCompletionRequest(
+            model="m",
+            messages=[],
+            tools=[t.model_dump() for t in sample_tools],
+            tool_choice="auto",
+        )
+        grammar_off = _tool_calling_grammar("glm47", sample_tools, request_off)
+        assert grammar_off is not None
+        assert _is_grammar_accept_string(
+            grammar_off, "quoted: " + call + " in the docs"
+        )
+    finally:
+        monkeypatch.undo()
+
+
 def test_parallel_tool_calls_false_does_not_enable_calls_with_response_format(
     sample_tools,
 ):

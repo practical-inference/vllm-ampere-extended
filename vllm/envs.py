@@ -270,6 +270,9 @@ if TYPE_CHECKING:
     VLLM_TOOL_PARSE_REGEX_TIMEOUT_SECONDS: int = 1
     VLLM_ENFORCE_STRICT_TOOL_CALLING: bool = True
     VLLM_BEAM_ALWAYS_CONSTRAIN_OUTPUT: bool = True
+    # GLM-4.7 tool_choice=auto: forbid the tool-call marker in prose regions
+    # of the structural tag (quoted-with-args phantoms become ungenerable).
+    VLLM_GLM47_CONSTRAIN_PROSE: bool = True
     VLLM_MQ_MAX_CHUNK_BYTES_MB: int = 16
     VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: int = 300
     VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS: int = 5
@@ -2047,6 +2050,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # without tool or structured output constraints.
     "VLLM_BEAM_ALWAYS_CONSTRAIN_OUTPUT": lambda: (
         os.getenv("VLLM_BEAM_ALWAYS_CONSTRAIN_OUTPUT", "True").lower() in ("true", "1")
+    ),
+    # GLM-4.7 tool_choice=auto: forbid the tool-call marker in prose regions
+    # of the structural tag (quoted-with-args phantoms become ungenerable).
+    "VLLM_GLM47_CONSTRAIN_PROSE": lambda: (
+        os.getenv("VLLM_GLM47_CONSTRAIN_PROSE", "True").lower() in ("true", "1")
     ),
     # Control the max chunk bytes (in MB) for the rpc message queue.
     # Object larger than this threshold will be broadcast to worker
