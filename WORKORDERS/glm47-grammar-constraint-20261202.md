@@ -76,6 +76,19 @@ already exists), so this WO also de-risks the Route-C-2 port.
 
 ## Status
 
-- [ ] Grammar injection wired + opt-in knob
-- [ ] Interaction audit (lookahead, fallbacks)
-- [ ] Tests + canary + promote
+- [x] Grammar injection wired + opt-in knob (VLLM_GLM47_CONSTRAIN_PROSE,
+      default on; commit 032b92e046 on ampere-glm47-stack). Scope note:
+      the beam-path framing was superseded - the serving path already
+      builds GLM structural tags (abstract_parser._apply_structural_tag);
+      the fix is the auto-branch grammar shape (marker-excluded prose +
+      zero-or-more call tags).
+- [x] Interaction audit: lookahead unchanged (guards unconstrained
+      requests); required/named paths untouched; zero-call replies valid.
+- [x] Tests: 285/285 registry suite + new interaction test (knob on
+      forbids marker-in-prose, knob off restores, calls still parse).
+- [ ] Canary + promote: BLOCKED on the review pipeline - adversarial
+      gate fail-closed after 3 runs (glm resume, glm fresh, qwen fresh):
+      every attack verdict-less (GLM hang class + qwen exit-0-no-verdict
+      class, same day as the reviewer-reliability ledger row). Smell gate
+      PASSED (qwen CLEAN). Owner sign-off required for SKIPPED or wait
+      for backend recovery.
