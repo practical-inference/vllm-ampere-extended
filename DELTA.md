@@ -3,8 +3,8 @@
 
 `main` = upstream `main` (nightly merge) + the commits below: 94 source commits (81 files changed, 6699 insertions(+), 474 deletions(-)).
 
-Diff base: upstream commit `0c1634b03a` — the tip this tree last merged from origin. Reproduce at this commit with:
-`git log --no-merges 0c1634b03a..2a2a248d2f -- vllm/ csrc/` and `git diff --stat 0c1634b03a..2a2a248d2f -- vllm/ csrc/`.
+Diff base: upstream commit `f8ddcff610` — the tip this tree last merged from origin. Reproduce at this commit with:
+`git log --no-merges f8ddcff610..d6c4c40e96 -- vllm/ csrc/` and `git diff --stat f8ddcff610..d6c4c40e96 -- vllm/ csrc/`.
 
 Areas upstream does not ship for this hardware are what this distribution exists to carry; general fixes are contributed upstream first (see README). Regenerated automatically by the nightly integrate.
 
@@ -25,7 +25,7 @@ Areas upstream does not ship for this hardware are what this distribution exists
 
 <details><summary>Full commit list</summary>
 
-- docs: regenerate DELTA.md for the current delta (2a2a248d2f)
+- fix: upstream drift in fork delta — logger init, softmax_scale rename (6b4db2ab39)
 - [Feature][Parser] Data regions: quoted delimiters in declared spans stay inert (098aeb5769)
 - [Fix][Parser] Emit unknown tool names instead of dropping the turn (glm47, minimax_m2) (7639e43d40)
 - [Bugfix][Parser] Hold GLM-4.7 tool openers in plain prose for lookahead (96f73bf320)
