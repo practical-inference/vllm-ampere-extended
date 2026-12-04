@@ -1,10 +1,10 @@
 <!-- markdownlint-disable MD060 -->
 # Delta vs upstream vLLM
 
-`main` = upstream `main` (nightly merge) + the commits below: 95 source commits (82 files changed, 6893 insertions(+), 544 deletions(-)).
+`main` = upstream `main` (nightly merge) + the commits below: 96 source commits (82 files changed, 6903 insertions(+), 545 deletions(-)).
 
 Diff base: upstream commit `c1c04896c1` — the tip this tree last merged from origin. Reproduce at this commit with:
-`git log --no-merges c1c04896c1..3faf485631 -- vllm/ csrc/` and `git diff --stat c1c04896c1..3faf485631 -- vllm/ csrc/`.
+`git log --no-merges c1c04896c1..9e9b84e374 -- vllm/ csrc/` and `git diff --stat c1c04896c1..9e9b84e374 -- vllm/ csrc/`.
 
 Areas upstream does not ship for this hardware are what this distribution exists to carry; general fixes are contributed upstream first (see README). Regenerated automatically by the nightly integrate.
 
@@ -14,7 +14,7 @@ Areas upstream does not ship for this hardware are what this distribution exists
 | spec-decode fixes | 16 |
 | sparse attention (TRITON_MLA_SPARSE) | 10 |
 | model bring-up (GLM5Next / Qwen4Exp / DSV41) | 10 |
-| KV-cache / offload fixes | 5 |
+| KV-cache / offload fixes | 6 |
 | fork delta (squash: spec-decode fixes + KV-cache / offload fixes) | 3 |
 | fork delta (squash: sparse attention (TRITON_MLA_SPARSE) + model bring-up (GLM5Next / Qwen4Exp / DSV41)) | 1 |
 | fork delta (squash: model bring-up (GLM5Next / Qwen4Exp / DSV41) + spec-decode fixes + KV-cache / offload fixes) | 1 |
@@ -25,6 +25,7 @@ Areas upstream does not ship for this hardware are what this distribution exists
 
 <details><summary>Full commit list</summary>
 
+- fix: restore fork allocate guard + fork mid-block semantics post-merge (9e9b84e374)
 - fix: CUDA fp8_ds_mla boot died on the XPU sparse-MLA quantized-KV guard (3f4849de9b)
 - fix: upstream drift in fork delta — logger init, softmax_scale rename (6b4db2ab39)
 - [Feature][Parser] Data regions: quoted delimiters in declared spans stay inert (098aeb5769)
