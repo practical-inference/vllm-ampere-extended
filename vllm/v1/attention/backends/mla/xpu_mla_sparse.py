@@ -95,6 +95,10 @@ class XPUMLASparseImpl(SparseMLACommonImpl[XPUMLASparseMetadata]):
     # Layers with their own indexer convert their top-k directly; only
     # multi-layer index groups share one conversion across layers.
     group_conversion_decode_only: ClassVar[bool] = True
+    # Quantized-KV rejection is an XPU-kernel limitation. Subclasses that
+    # support quantized KV on other platforms (TritonMLASparseImpl on CUDA
+    # fp8_ds_mla) clear this flag; the guard stays for the XPU base.
+    allow_quantized_kv: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -112,7 +116,7 @@ class XPUMLASparseImpl(SparseMLACommonImpl[XPUMLASparseMetadata]):
         indexer: "Indexer | None" = None,
         **mla_args: Any,
     ) -> None:
-        if is_quantized_kv_cache(kv_cache_dtype):
+        if is_quantized_kv_cache(kv_cache_dtype) and not self.allow_quantized_kv:
             raise NotImplementedError("FP8 kv is not supported with XPU MLA Sparse yet")
         super().__init__(
             num_heads,
