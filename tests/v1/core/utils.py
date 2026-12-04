@@ -102,6 +102,7 @@ def create_scheduler(
     lora_config: LoRAConfig | None = None,
     speculative_config: SpeculativeConfig | None = None,
     encoder_cache_size: int | None = None,
+    prefix_cache_retention_interval: int | None = None,
     enable_logging_iteration_details: bool = False,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
@@ -258,6 +259,7 @@ def create_scheduler(
         num_blocks=num_blocks,  # A large number of blocks to hold all requests
         kv_cache_tensors=[],
         kv_cache_groups=kv_cache_groups,
+        prefix_cache_retention_interval=prefix_cache_retention_interval,
     )
     cache_config.num_gpu_blocks = num_blocks
     if scheduler_cls is None:

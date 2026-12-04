@@ -984,7 +984,16 @@ class ParserEngine(Parser):
         if len(tool_call_deltas) > 1:
             tool_call_deltas = self._coalesce_tool_call_deltas(tool_call_deltas)
 
-        if self._deferred_content and (not seen_tool_event or not tool_call_deltas):
+        flush_deferred_ws = (
+            self._deferred_content
+            and not self._deferred_content.strip()
+            and not self._drop_ws_only_content_before_tools
+        )
+        if self._deferred_content and (
+            not seen_tool_event
+            or not tool_call_deltas
+            or flush_deferred_ws
+        ):
             # Deferred content carried in from a previous delta precedes this
             # delta's content; content deferred during this call (text after
             # an unpromoted tool event) follows it.

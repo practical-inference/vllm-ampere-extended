@@ -193,6 +193,10 @@ class TritonMLASparseImpl(XPUMLASparseImpl):
     """Triton sparse-MLA impl with split-KV decode (3-7× faster than the
     single-pass XPU base for single-query decode on SM80 / SM121)."""
 
+    # CUDA fp8_ds_mla is this impl's primary serving path; the XPU base's
+    # quantized-KV rejection does not apply here.
+    allow_quantized_kv = True
+
     def get_fp8_ds_mla_row_bytes(self) -> int:
         # NoPE models (head_size 512) drop the rope tail: 528B pages written
         # and read by the Triton kernels (see triton_mla_sparse_kernel).
@@ -297,7 +301,7 @@ class TritonMLASparseImpl(XPUMLASparseImpl):
                 q,
                 kv,
                 indices,
-                sm_scale=self.softmax_scale,
+                sm_scale=self.scale,
                 num_kv_splits=splits,
                 sm_count=self._sm_count,
             )
@@ -357,7 +361,7 @@ class TritonMLASparseImpl(XPUMLASparseImpl):
             q,
             kv_c_and_k_pe_cache,
             topk_indices,
-            sm_scale=self.softmax_scale,
+            sm_scale=self.scale,
             sm_count=self._sm_count,
         )
         return output[:, : self.num_heads, :]
@@ -383,7 +387,7 @@ class TritonMLASparseImpl(XPUMLASparseImpl):
                 q,
                 kv_c_and_k_pe_cache.view(torch.uint8),
                 topk_indices,
-                sm_scale=self.softmax_scale,
+                sm_scale=self.scale,
             )
             return fused_out[:, : self.num_heads, :]
 

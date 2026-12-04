@@ -327,6 +327,13 @@ def qwen3_config(
         stream_arg_deltas=True,
         strip_trailing_reasoning_whitespace=False,
         tool_args_json=False,
+        # Backtick spans are data regions: quoted wire-format markers
+        # inside them stay inert text in the host channel. Markers
+        # assembled, never spelled, per session discipline.
+        data_regions={
+            state: (chr(96), chr(96))
+            for state in (ParserState.REASONING, ParserState.CONTENT)
+        },
     )
 
 

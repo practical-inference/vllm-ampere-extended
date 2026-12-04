@@ -38,6 +38,7 @@ from vllm.parser.engine.registered_adapters import (
     Glm47MoeParser,
     GraniteParser,
     GraniteThinkingParser,
+    ErgoParser,
     InklingParser,
     KimiK2Parser,
     MiMoParser,
@@ -1462,6 +1463,58 @@ _GRANITE_SCENARIOS: list[Scenario] = [
 ]
 
 
+
+# ── Ergo (control-token turns, JSON tool body) ───────────────────────
+
+_ERGO_VOCAB: dict[str, int] = {
+    "<ctrl0>": 50,
+    "<ctrl1>": 51,
+    "<ctrl2>": 52,
+    "<ctrl3>": 53,
+    "<ctrl4>": 54,
+    "<ctrl100>": 55,
+}
+
+
+def _ergo_segments(scenario: Scenario) -> list[tuple[str, bool]]:
+    segs: list[tuple[str, bool]] = []
+    if scenario.reasoning is not None:
+        segs.append((scenario.reasoning, False))
+    if scenario.content is not None or scenario.tool_calls is not None:
+        segs.append(("<ctrl2>", True))
+    if scenario.tool_calls is not None and not scenario.tool_calls:
+        segs.extend([("<ctrl3>", True), ("<ctrl4>", True)])
+    if scenario.content is not None:
+        segs.append((scenario.content, False))
+    if scenario.tool_calls:
+        for tc in scenario.tool_calls:
+            args = json.dumps(tc.arguments, ensure_ascii=False, separators=(",", ":"))
+            payload = f'{{"name":"{tc.name}","arguments":{args}}}'
+            segs.extend([("<ctrl3>", True), (payload, False), ("<ctrl4>", True)])
+    return segs
+
+
+def _build_ergo(scenario: Scenario, validate: bool = True) -> Sample:
+    prompt_token_ids = None
+    if scenario.after_tool_response:
+        # Prompt tail closes the interaction; the parser starts in content.
+        prompt_token_ids = [_ERGO_VOCAB["<ctrl0>"], _ERGO_VOCAB["<ctrl100>"]]
+    sample = _make_sample(
+        sample_id=f"ergo-{scenario.id}",
+        description=scenario.description,
+        vocab=_ERGO_VOCAB,
+        segments=_ergo_segments(scenario),
+        expected_reasoning=scenario.reasoning if scenario.reasoning is not None else "",
+        expected_content=scenario.content,
+        expected_tool_calls=_expected_tc(scenario),
+        tools=_expected_tools(scenario),
+        prompt_token_ids=prompt_token_ids,
+    )
+    if validate:
+        _validate_sample(sample, ErgoParser)
+    return sample
+
+
 # ── Registry and public API ──────────────────────────────────────────
 
 _BUILDERS: dict[str, Any] = {
@@ -1485,6 +1538,7 @@ _BUILDERS: dict[str, Any] = {
     "ripple": _build_ripple,
     "zaya": _build_zaya,
     "muse": _build_muse,
+    "ergo": _build_ergo,
 }
 
 
