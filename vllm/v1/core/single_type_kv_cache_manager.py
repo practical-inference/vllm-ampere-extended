@@ -2487,6 +2487,15 @@ class MambaManager(SingleTypeKVCacheManager):
             prev_block_len = len(req_blocks)
             blocks_allocated = request_id in self._allocated_block_reqs
 
+            # `num_required_blocks` might be less than `len(req_blocks)` if
+            # blocks are over-allocated at last round.
+            if (
+                num_required_blocks <= prev_block_len
+                and not has_partial_hit
+                and not checkpoint_block
+            ):
+                self._allocated_block_reqs.add(request_id)
+                return []
             if num_required_blocks > prev_block_len:
                 # Record the last state block
                 if blocks_allocated:
@@ -2669,7 +2678,7 @@ class MambaManager(SingleTypeKVCacheManager):
             self.num_cached_block[request.request_id] = max(
                 self.num_cached_block.get(request.request_id, 0), start_idx + 1
             )
-            self._mid_block_states.setdefault(request.request_id, set()).add(start_idx)
+            self._mid_block_states.setdefault(request.request_id, {})[start_idx] = 0
         ckpt_pos = self._select_prefill_checkpoint(
             total_computed_tokens,
             num_tokens_main_model,
