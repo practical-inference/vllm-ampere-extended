@@ -1,21 +1,22 @@
 <!-- markdownlint-disable MD060 -->
 # Delta vs upstream vLLM
 
-`main` = upstream `main` (nightly merge) + the commits below: 92 source commits (80 files changed, 6592 insertions(+), 473 deletions(-)).
+`main` = upstream `main` (nightly merge) + the commits below: 94 source commits (81 files changed, 6699 insertions(+), 474 deletions(-)).
 
-Diff base: upstream commit `05a3fd73f9` — the tip this tree last merged from origin. Reproduce at this commit with:
-`git log --no-merges 05a3fd73f9..fcb7799eca -- vllm/ csrc/` and `git diff --stat 05a3fd73f9..fcb7799eca -- vllm/ csrc/`.
+Diff base: upstream commit `0c1634b03a` — the tip this tree last merged from origin. Reproduce at this commit with:
+`git log --no-merges 0c1634b03a..2a2a248d2f -- vllm/ csrc/` and `git diff --stat 0c1634b03a..2a2a248d2f -- vllm/ csrc/`.
 
 Areas upstream does not ship for this hardware are what this distribution exists to carry; general fixes are contributed upstream first (see README). Regenerated automatically by the nightly integrate.
 
 | Area | Commits |
 |---|---|
-| general fixes | 44 |
+| general fixes | 45 |
 | spec-decode fixes | 16 |
 | model bring-up (GLM5Next / Qwen4Exp / DSV41) | 10 |
 | sparse attention (TRITON_MLA_SPARSE) | 9 |
 | KV-cache / offload fixes | 5 |
 | fork delta (squash: spec-decode fixes + KV-cache / offload fixes) | 3 |
+| fork delta (squash: sparse attention (TRITON_MLA_SPARSE) + model bring-up (GLM5Next / Qwen4Exp / DSV41)) | 1 |
 | fork delta (squash: model bring-up (GLM5Next / Qwen4Exp / DSV41) + spec-decode fixes + KV-cache / offload fixes) | 1 |
 | fork delta (squash: sparse attention (TRITON_MLA_SPARSE) + model bring-up (GLM5Next / Qwen4Exp / DSV41) + spec-decode fixes + KV-cache / offload fixes) | 1 |
 | fork delta (squash: sparse attention (TRITON_MLA_SPARSE) + KV-cache / offload fixes) | 1 |
@@ -24,6 +25,8 @@ Areas upstream does not ship for this hardware are what this distribution exists
 
 <details><summary>Full commit list</summary>
 
+- docs: regenerate DELTA.md for the current delta (2a2a248d2f)
+- [Feature][Parser] Data regions: quoted delimiters in declared spans stay inert (098aeb5769)
 - [Fix][Parser] Emit unknown tool names instead of dropping the turn (glm47, minimax_m2) (7639e43d40)
 - [Bugfix][Parser] Hold GLM-4.7 tool openers in plain prose for lookahead (96f73bf320)
 - [Parser] reset markdown code-context alongside _reset_json_collection_state (05a4512d81)
