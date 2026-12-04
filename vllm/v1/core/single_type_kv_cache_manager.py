@@ -2496,157 +2496,156 @@ class MambaManager(SingleTypeKVCacheManager):
             ):
                 self._allocated_block_reqs.add(request_id)
                 return []
-            if num_required_blocks > prev_block_len:
-                # Record the last state block
-                if blocks_allocated:
-                    # We always save the running state at the last
-                    # (1 + num_speculative_blocks) block
-                    self.last_state_block_idx[request_id] = (
-                        prev_block_len - 1 - self.num_speculative_blocks
-                    )
-                elif prev_block_len > 0:
-                    # When a new request hits the prefix cache, the last block
-                    # saves the hit state.
-                    self.last_state_block_idx[request_id] = prev_block_len - 1
-
-                num_skipped_blocks = num_required_blocks - spec_blocks - 1
-                # null blocks
-                if prev_block_len < num_skipped_blocks:
-                    req_blocks.extend(
-                        [
-                            self._null_block
-                            for _ in range(prev_block_len, num_skipped_blocks)
-                        ]
-                    )
-
-                if blocks_allocated and request_id not in self._spec_released:
-                    # Relocate exclusively owned scratch blocks this step leaves
-                    # behind. In a checkpoint step, one at the checkpoint index
-                    # stays: the worker exports the checkpoint into that column.
-                    for block_idx in range(
-                        prev_block_len - self.num_speculative_blocks, prev_block_len
-                    ):
-                        if block_idx < num_skipped_blocks:
-                            self._relocate_speculative_block(req_blocks, block_idx)
-                        else:
-                            break
-                num_new_blocks = max(num_required_blocks - len(req_blocks), 0)
-                if has_partial_hit:
-                    num_new_blocks = max(num_new_blocks, 0) + 1
-                max_new_blocks = 1 + int(has_partial_hit) + checkpoint_block
-                if not blocks_allocated:
-                    max_new_blocks += self.num_speculative_blocks
-                elif released:
-                    # A pinned row has no window scratch to relocate: the
-                    # boundary advance the normal row absorbs free via
-                    # relocation is explicit row-length growth here. Budget
-                    # the same window's worth in the per-step bound — the
-                    # advance this bound already allows a normal row.
-                    max_new_blocks += self.num_speculative_blocks
-                # A request admitted at the K=0 tier holds its speculative
-                # window as null positions: they are row slots, not pool
-                # blocks, so the physical take is smaller by the window.
-                free_window = (
-                    self.num_speculative_blocks
-                    if released and not blocks_allocated
-                    else 0
+            # Record the last state block
+            if blocks_allocated:
+                # We always save the running state at the last
+                # (1 + num_speculative_blocks) block
+                self.last_state_block_idx[request_id] = (
+                    prev_block_len - 1 - self.num_speculative_blocks
                 )
-                # The pinned window's null positions refill in place as
-                # the boundary advances into them: physical blocks beyond
-                # the row-length need, bounded by the window. Without the
-                # refill the state chain would walk into null blocks.
-                fill_pool = 0
-                if released:
-                    live_start = max(num_skipped_blocks - checkpoint_block, 0)
-                    fill_pool = sum(
-                        1 for block in req_blocks[live_start:] if block.is_null
-                    )
-                if num_new_blocks > max_new_blocks:
-                    row_kinds = "".join(
-                        "N" if block.is_null else "R" for block in req_blocks
-                    )
-                    row_view = (
-                        row_kinds[:40] + ".." + row_kinds[-40:]
-                        if len(row_kinds) > 84
-                        else row_kinds
-                    )
-                    raise AssertionError(
-                        "mamba row accounting exceeded the per-step bound: "
-                        f"released={released} "
-                        f"blocks_allocated={blocks_allocated} "
-                        f"num_required={num_required_blocks} "
-                        f"row_len={len(req_blocks)} row={row_view} "
-                        f"num_skipped={num_skipped_blocks} "
-                        f"checkpoint={checkpoint_block} "
-                        f"partial_hit={has_partial_hit} fill_pool={fill_pool} "
-                        f"free_window={free_window} "
-                        f"num_new={num_new_blocks} max_new={max_new_blocks} "
-                        f"spec_blocks={spec_blocks}"
-                    )
-                new_blocks = self.block_pool.get_new_blocks(
-                    num_new_blocks + fill_pool - free_window
+            elif prev_block_len > 0:
+                # When a new request hits the prefix cache, the last block
+                # saves the hit state.
+                self.last_state_block_idx[request_id] = prev_block_len - 1
+
+            num_skipped_blocks = num_required_blocks - spec_blocks - 1
+            # null blocks
+            if prev_block_len < num_skipped_blocks:
+                req_blocks.extend(
+                    [
+                        self._null_block
+                        for _ in range(prev_block_len, num_skipped_blocks)
+                    ]
                 )
-                if fill_pool:
-                    fill_limit = len(new_blocks) - int(has_partial_hit)
-                    fill_idx: list[int] = []
-                    for idx in range(live_start, len(req_blocks)):
-                        if len(fill_idx) >= fill_limit:
-                            break
-                        if req_blocks[idx].is_null:
-                            fill_idx.append(idx)
-                    for idx, block in zip(fill_idx, new_blocks):
-                        req_blocks[idx] = block
-                    if fill_idx:
-                        self._spec_row_rebuilds.add(request_id)
-                        new_blocks = new_blocks[len(fill_idx) :]
-                returned_blocks = req_blocks[prev_block_len:]
-                if partial_hit is not None:
-                    block_idx, source_block = partial_hit
-                    cow_block = new_blocks[0]
-                    new_blocks = new_blocks[1:]
-                    if blocks_allocated:
-                        # The worker block table of a running request is
-                        # append-only, so the request must stay on
-                        # source_block. Move the cache entry to cow_block
-                        # instead; the queued copy fills it before forward
-                        # overwrites source_block.
-                        assert req_blocks[block_idx] is source_block
-                        self.block_pool.move_block_hashes(source_block, cow_block)
-                        self._pending_cow_copies.append((source_block, cow_block))
-                        source_block.ref_cnt += 1
-                        producer_tail = self._producer_partial_tail_reqs.pop(
-                            request_id, None
-                        )
-                        if producer_tail is not None:
-                            marker_block, boundary_tokens = producer_tail
-                            assert marker_block is source_block
-                            # This CoW preserved a producer's own boundary
-                            # state in cow_block; hand it to the connector for
-                            # partial-tail offload once the copy has run.
-                            self._pending_boundary_state_offloads.append(
-                                (
-                                    request_id,
-                                    self.kv_cache_group_id,
-                                    cow_block,
-                                    boundary_tokens,
-                                )
-                            )
-                        if cow_block.block_hash is not None:
-                            # The moved entry is only filled by this step's
-                            # copy, so defer same-step hits on it.
-                            self.cached_blocks_this_step.add(cow_block.block_hash)
+
+            if blocks_allocated and request_id not in self._spec_released:
+                # Relocate exclusively owned scratch blocks this step leaves
+                # behind. In a checkpoint step, one at the checkpoint index
+                # stays: the worker exports the checkpoint into that column.
+                for block_idx in range(
+                    prev_block_len - self.num_speculative_blocks, prev_block_len
+                ):
+                    if block_idx < num_skipped_blocks:
+                        self._relocate_speculative_block(req_blocks, block_idx)
                     else:
-                        self._apply_cow(request_id, block_idx, source_block, cow_block)
-                        returned_blocks = [cow_block] + returned_blocks
-                req_blocks.extend(new_blocks)
-                if free_window:
-                    req_blocks.extend([self._null_block] * free_window)
-                self._allocated_block_reqs.add(request_id)
-                self._partial_hit_reqs.pop(request_id, None)
-                returned_blocks.extend(new_blocks)
-                if free_window:
-                    returned_blocks.extend([self._null_block] * free_window)
-                return returned_blocks
+                        break
+            num_new_blocks = max(num_required_blocks - len(req_blocks), 0)
+            if has_partial_hit:
+                num_new_blocks = max(num_new_blocks, 0) + 1
+            max_new_blocks = 1 + int(has_partial_hit) + checkpoint_block
+            if not blocks_allocated:
+                max_new_blocks += self.num_speculative_blocks
+            elif released:
+                # A pinned row has no window scratch to relocate: the
+                # boundary advance the normal row absorbs free via
+                # relocation is explicit row-length growth here. Budget
+                # the same window's worth in the per-step bound — the
+                # advance this bound already allows a normal row.
+                max_new_blocks += self.num_speculative_blocks
+            # A request admitted at the K=0 tier holds its speculative
+            # window as null positions: they are row slots, not pool
+            # blocks, so the physical take is smaller by the window.
+            free_window = (
+                self.num_speculative_blocks
+                if released and not blocks_allocated
+                else 0
+            )
+            # The pinned window's null positions refill in place as
+            # the boundary advances into them: physical blocks beyond
+            # the row-length need, bounded by the window. Without the
+            # refill the state chain would walk into null blocks.
+            fill_pool = 0
+            if released:
+                live_start = max(num_skipped_blocks - checkpoint_block, 0)
+                fill_pool = sum(
+                    1 for block in req_blocks[live_start:] if block.is_null
+                )
+            if num_new_blocks > max_new_blocks:
+                row_kinds = "".join(
+                    "N" if block.is_null else "R" for block in req_blocks
+                )
+                row_view = (
+                    row_kinds[:40] + ".." + row_kinds[-40:]
+                    if len(row_kinds) > 84
+                    else row_kinds
+                )
+                raise AssertionError(
+                    "mamba row accounting exceeded the per-step bound: "
+                    f"released={released} "
+                    f"blocks_allocated={blocks_allocated} "
+                    f"num_required={num_required_blocks} "
+                    f"row_len={len(req_blocks)} row={row_view} "
+                    f"num_skipped={num_skipped_blocks} "
+                    f"checkpoint={checkpoint_block} "
+                    f"partial_hit={has_partial_hit} fill_pool={fill_pool} "
+                    f"free_window={free_window} "
+                    f"num_new={num_new_blocks} max_new={max_new_blocks} "
+                    f"spec_blocks={spec_blocks}"
+                )
+            new_blocks = self.block_pool.get_new_blocks(
+                num_new_blocks + fill_pool - free_window
+            )
+            if fill_pool:
+                fill_limit = len(new_blocks) - int(has_partial_hit)
+                fill_idx: list[int] = []
+                for idx in range(live_start, len(req_blocks)):
+                    if len(fill_idx) >= fill_limit:
+                        break
+                    if req_blocks[idx].is_null:
+                        fill_idx.append(idx)
+                for idx, block in zip(fill_idx, new_blocks):
+                    req_blocks[idx] = block
+                if fill_idx:
+                    self._spec_row_rebuilds.add(request_id)
+                    new_blocks = new_blocks[len(fill_idx) :]
+            returned_blocks = req_blocks[prev_block_len:]
+            if partial_hit is not None:
+                block_idx, source_block = partial_hit
+                cow_block = new_blocks[0]
+                new_blocks = new_blocks[1:]
+                if blocks_allocated:
+                    # The worker block table of a running request is
+                    # append-only, so the request must stay on
+                    # source_block. Move the cache entry to cow_block
+                    # instead; the queued copy fills it before forward
+                    # overwrites source_block.
+                    assert req_blocks[block_idx] is source_block
+                    self.block_pool.move_block_hashes(source_block, cow_block)
+                    self._pending_cow_copies.append((source_block, cow_block))
+                    source_block.ref_cnt += 1
+                    producer_tail = self._producer_partial_tail_reqs.pop(
+                        request_id, None
+                    )
+                    if producer_tail is not None:
+                        marker_block, boundary_tokens = producer_tail
+                        assert marker_block is source_block
+                        # This CoW preserved a producer's own boundary
+                        # state in cow_block; hand it to the connector for
+                        # partial-tail offload once the copy has run.
+                        self._pending_boundary_state_offloads.append(
+                            (
+                                request_id,
+                                self.kv_cache_group_id,
+                                cow_block,
+                                boundary_tokens,
+                            )
+                        )
+                    if cow_block.block_hash is not None:
+                        # The moved entry is only filled by this step's
+                        # copy, so defer same-step hits on it.
+                        self.cached_blocks_this_step.add(cow_block.block_hash)
+                else:
+                    self._apply_cow(request_id, block_idx, source_block, cow_block)
+                    returned_blocks = [cow_block] + returned_blocks
+            req_blocks.extend(new_blocks)
+            if free_window:
+                req_blocks.extend([self._null_block] * free_window)
+            self._allocated_block_reqs.add(request_id)
+            self._partial_hit_reqs.pop(request_id, None)
+            returned_blocks.extend(new_blocks)
+            if free_window:
+                returned_blocks.extend([self._null_block] * free_window)
+            return returned_blocks
     def prepare_prefill_checkpoint(
         self,
         request: Request | None,
