@@ -297,7 +297,7 @@ class TritonMLASparseImpl(XPUMLASparseImpl):
                 q,
                 kv,
                 indices,
-                sm_scale=self.softmax_scale,
+                sm_scale=self.scale,
                 num_kv_splits=splits,
                 sm_count=self._sm_count,
             )
@@ -357,7 +357,7 @@ class TritonMLASparseImpl(XPUMLASparseImpl):
             q,
             kv_c_and_k_pe_cache,
             topk_indices,
-            sm_scale=self.softmax_scale,
+            sm_scale=self.scale,
             sm_count=self._sm_count,
         )
         return output[:, : self.num_heads, :]
@@ -383,7 +383,7 @@ class TritonMLASparseImpl(XPUMLASparseImpl):
                 q,
                 kv_c_and_k_pe_cache.view(torch.uint8),
                 topk_indices,
-                sm_scale=self.softmax_scale,
+                sm_scale=self.scale,
             )
             return fused_out[:, : self.num_heads, :]
 

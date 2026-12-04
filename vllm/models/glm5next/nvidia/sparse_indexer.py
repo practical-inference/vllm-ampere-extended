@@ -6,6 +6,8 @@ from typing import Any
 
 import torch
 
+from vllm.logger import init_logger
+
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import get_current_vllm_config_or_none
@@ -60,6 +62,8 @@ from vllm.v1.attention.ops.mqa_logits_triton import (
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
+
+logger = init_logger(__name__)
 if current_platform.is_cuda_alike():
     from vllm import _custom_ops as ops
 
