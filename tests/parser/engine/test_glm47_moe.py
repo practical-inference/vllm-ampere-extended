@@ -736,7 +736,9 @@ class TestToolStartLookaheadInPlainProse:
         # markdown-code literal treatment does not fire, but the hold
         # gate must still exclude code positions — which only works if
         # the md context is tracked whenever EITHER flag is set. Pins
-        # the tracking gate to `requires_prose or lookahead`.
+        # the tracking gate to `requires_prose or lookahead`. Data
+        # regions are opted out: a fence is a region there, and this
+        # test is about the flags, not the region mechanism.
         from dataclasses import replace
 
         from vllm.parser.glm47_moe import glm47_moe_config
@@ -747,6 +749,7 @@ class TestToolStartLookaheadInPlainProse:
                 glm47_moe_config(),
                 tool_start_requires_prose=False,
                 tool_start_lookahead=True,
+                data_regions=None,
             ),
         )
         # Opener inside a fenced block: not a prose position, so the

@@ -168,6 +168,20 @@ class ParserEngineConfig:
     # not undo the end; its config opts out.
     reasoning_start_reopens: bool = True
 
+    # Delimited data regions per state: state -> (open, close) marker text.
+    # While a region is open in its state, every terminal the lexer or
+    # scanner finds is quoted model text: it is emitted to the state's
+    # content channel and no transition applies. The markers themselves are
+    # content too. Models quote their own markup (code spans around
+    # wire-format examples), and a quoted delimiter must not flip parser
+    # state or vanish — the delimiter-death class. v1 requires
+    # single-character markers (backtick spans), which cannot split across
+    # streaming deltas; regions are per-state documents and close on any
+    # state change. A declared state must have a `content_events` entry so
+    # consumed text always surfaces (no silent discards). None disables
+    # the mechanism.
+    data_regions: Mapping[ParserState, tuple[str, str]] | None = None
+
     def __post_init__(self) -> None:
         if self.arg_value_extender is not None and (
             self.arg_converter is None or not self.stream_arg_deltas
@@ -176,6 +190,18 @@ class ParserEngineConfig:
                 f"{self.name}: arg_value_extender requires arg_converter "
                 "and stream_arg_deltas=True"
             )
+        if self.data_regions is not None:
+            for state, (open_text, close_text) in self.data_regions.items():
+                if len(open_text) != 1 or len(close_text) != 1:
+                    raise ValueError(
+                        f"{self.name}: data_regions markers must be single "
+                        f"characters (v1), got {open_text!r}/{close_text!r}"
+                    )
+                if state not in self.content_events:
+                    raise ValueError(
+                        f"{self.name}: data_regions state {state} has no "
+                        "content_events entry; region text would be discarded"
+                    )
 
     def terminal_literal(self, name: str) -> str | None:
         """Canonical spelling of terminal *name*, or `None` if undeclared."""

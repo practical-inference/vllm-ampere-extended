@@ -308,6 +308,15 @@ def glm47_moe_config(thinking: bool = True) -> ParserEngineConfig:
         # real zero-argument call cancels as if quoted — accepted because
         # GLM invocations carry arguments in practice.
         tool_start_lookahead=True,
+        # Backtick spans (inline code and fences) are data regions: the
+        # model quotes wire-format markers inside them, and a quoted
+        # delimiter must stay inert text in the host channel instead of
+        # flipping state or vanishing. Markers assembled, never spelled,
+        # per session discipline.
+        data_regions={
+            state: (chr(96), chr(96))
+            for state in (ParserState.REASONING, ParserState.CONTENT)
+        },
     )
 
 

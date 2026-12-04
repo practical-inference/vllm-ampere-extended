@@ -224,6 +224,7 @@ class StreamingParserEngine:
         self._reset_args_state()
         self._reset_json_collection_state()
         self._in_arg_value = False
+        self._in_data_region = False
         self._reset_code_context()
         self._reset_pending_open()
 
@@ -236,6 +237,31 @@ class StreamingParserEngine:
         self._md_fence_len = 0
         self._md_inline_len = 0
         self._md_at_line_start = True
+
+    def _track_data_region(self, text: str) -> None:
+        """Toggle the data-region flag from plain-state text.
+
+        Called for every text delta in a state with a declared region.
+        Markers are single characters (config validation), so they cannot
+        split across deltas and a plain scan is exact. Marker characters
+        themselves are content: the text flows to the host channel through
+        the normal `_emit_for_state` path regardless of the flag.
+        """
+        if self.config.data_regions is None:
+            return
+        region = self.config.data_regions.get(self.state)
+        if region is None:
+            return
+        open_char, close_char = region
+        if open_char == close_char:
+            if text.count(open_char) % 2:
+                self._in_data_region = not self._in_data_region
+            return
+        for char in text:
+            if char == open_char:
+                self._in_data_region = True
+            elif char == close_char:
+                self._in_data_region = False
 
     def _reset_pending_open(self) -> None:
         # `tool_start_lookahead` hold-state: the transition we deferred
@@ -509,6 +535,22 @@ class StreamingParserEngine:
     ) -> list[SemanticEvent]:
         events: list[SemanticEvent] = []
 
+        # Inside a data region every terminal is quoted model text: emit
+        # its literal to the state's channel instead of applying the
+        # transition. The literal routes through `_emit_for_state` so the
+        # region tracking sees a closer spelled inside a terminal value.
+        # A held `tool_start_lookahead` open is quoted too — cancel it.
+        if (
+            self._in_data_region
+            and self.config.data_regions is not None
+            and self.state in self.config.data_regions
+        ):
+            if self._pending_open_transition is not None:
+                events.extend(self._cancel_pending_open())
+            literal = value or self.config.terminal_literal(terminal) or ""
+            events.extend(self._emit_for_state(literal, token_count))
+            return events
+
         # Resolve any held `tool_start_lookahead` open before consulting
         # the transition table: `</tool_call>` cancels, any other
         # terminal commits (real call ≥ one structural marker follows).
@@ -692,6 +734,9 @@ class StreamingParserEngine:
             i += 1
 
     def _emit_for_state(self, text: str, token_count: int = 0) -> list[SemanticEvent]:
+        # Data-region tracking must see every text delta in a declared
+        # state, including neutralized terminal literals re-emitted below.
+        self._track_data_region(text)
         # Either prose-position flag needs the markdown context tracked:
         # `tool_start_requires_prose` cancels openers inside code, and
         # `tool_start_lookahead`'s hold gate excludes them. Tracking on
@@ -768,6 +813,12 @@ class StreamingParserEngine:
             and previous_state is not transition.next_state
         ):
             self._reset_code_context()
+
+        # Data regions are per-state documents: any state change closes
+        # the open region. Nothing is buffered in a region, so closing is
+        # a flag reset — no text to flush, no discard.
+        if previous_state is not transition.next_state:
+            self._in_data_region = False
 
         # Free-text arg value region tracking (terminal-keyed, applied on
         # every transition): the open terminal opens it, its close terminal
