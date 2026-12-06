@@ -468,6 +468,19 @@ class OffloadingConnectorScheduler:
             time.monotonic() - start_time,
         )
 
+    def _deferred_lookup_expired(self, req_status: RequestOffloadState) -> bool:
+        """Whether a deferred lookup has exceeded the force-resolve budget.
+
+        Arms the timer on first observation; 0 disables the bound."""
+        budget = self.config.deferred_lookup_timeout_seconds
+        if budget <= 0:
+            return False
+        now = time.monotonic()
+        if req_status.deferred_lookup_start_time is None:
+            req_status.deferred_lookup_start_time = now
+            return False
+        return now - req_status.deferred_lookup_start_time > budget
+
     def _generate_job_id(self) -> int:
         job_id = self._job_counter
         self._job_counter += 1
@@ -1007,6 +1020,24 @@ class OffloadingConnectorScheduler:
             handler.on_request_restarted(request.request_id)
 
         if req_status.transfer_jobs:
+            if self._deferred_lookup_expired(req_status):
+                # The transfer jobs never completed; a 0-hit miss lets the
+                # request prefill instead of parking in deferred_waiting
+                # forever. The stale jobs are left for step-end cleanup —
+                # this request issues no load, so the pending-jobs assert
+                # cannot fire on its behalf.
+                logger.warning(
+                    "Request %s deferred lookup exceeded "
+                    "deferred_lookup_timeout_seconds (%.1fs) with %d "
+                    "in-flight transfer job(s); forcing a 0-hit miss "
+                    "(prefill). This indicates a lost transfer completion.",
+                    request.request_id,
+                    time.monotonic()
+                    - (req_status.deferred_lookup_start_time or time.monotonic()),
+                    len(req_status.transfer_jobs),
+                )
+                req_status.deferred_lookup_start_time = None
+                return 0, False
             logger.debug(
                 "Delaying request %s since it still has in-flight transfers",
                 request.request_id,
@@ -1043,7 +1074,21 @@ class OffloadingConnectorScheduler:
                 time.monotonic() - lookup_start,
             )
             if num_hit_tokens is None:
-                if req_status.deferred_lookup_start_time is None:
+                if self._deferred_lookup_expired(req_status):
+                    # HIT_PENDING deferred past the budget: the tier state
+                    # this lookup waits on may never arrive. Force a 0-hit
+                    # miss so the request prefills instead of parking
+                    # forever in deferred_waiting.
+                    logger.warning(
+                        "Request %s deferred lookup exceeded "
+                        "deferred_lookup_timeout_seconds (%.1fs); forcing "
+                        "a 0-hit miss (prefill).",
+                        request.request_id,
+                        self.config.deferred_lookup_timeout_seconds,
+                    )
+                    req_status.deferred_lookup_start_time = None
+                    num_hit_tokens = 0
+                elif req_status.deferred_lookup_start_time is None:
                     req_status.deferred_lookup_start_time = lookup_start
             else:
                 self._maybe_observe_lookup_async_delay(req_status)

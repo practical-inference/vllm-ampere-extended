@@ -105,6 +105,11 @@ class SchedulerOffloadConfig(NamedTuple):
     retention_interval: int | None = None
     dcp_world_size: int = 1
     sync_load_budget_bytes: int = 0
+    # A lookup that defers (in-flight transfers, HIT_PENDING) longer than
+    # this is force-resolved to a 0-hit miss so the request prefills
+    # instead of parking in deferred_waiting forever. 0 disables the
+    # bound (never force-resolve).
+    deferred_lookup_timeout_seconds: float = 300.0
     # KV bytes per token on one worker, summed over the offloaded groups.
     kv_bytes_per_token: int = 0
 
@@ -242,6 +247,9 @@ class SchedulerOffloadConfig(NamedTuple):
             # Per-step KV bytes (per worker) loaded within the step (0 disables).
             sync_load_budget_bytes=int(
                 spec.extra_config.get("sync_load_budget_bytes", 0)
+            ),
+            deferred_lookup_timeout_seconds=float(
+                spec.extra_config.get("deferred_lookup_timeout_seconds", 300.0)
             ),
             kv_bytes_per_token=sum(
                 kv_cache_config.kv_cache_groups[g.group_id].page_size_bytes
