@@ -1,10 +1,10 @@
 <!-- markdownlint-disable MD060 -->
 # Delta vs upstream vLLM
 
-`main` = upstream `main` (nightly merge) + the commits below: 99 source commits (84 files changed, 6954 insertions(+), 529 deletions(-)).
+`main` = upstream `main` (nightly merge) + the commits below: 100 source commits (84 files changed, 6962 insertions(+), 529 deletions(-)).
 
-Diff base: upstream commit `978ffa43ba` — the tip this tree last merged from origin. Reproduce at this commit with:
-`git log --no-merges 978ffa43ba..cee35ffaf5 -- vllm/ csrc/` and `git diff --stat 978ffa43ba..cee35ffaf5 -- vllm/ csrc/`.
+Diff base: upstream commit `15fc3d2ddf` — the tip this tree last merged from origin. Reproduce at this commit with:
+`git log --no-merges 15fc3d2ddf..ef9ef4c08e -- vllm/ csrc/` and `git diff --stat 15fc3d2ddf..ef9ef4c08e -- vllm/ csrc/`.
 
 Areas upstream does not ship for this hardware are what this distribution exists to carry; general fixes are contributed upstream first (see README). Regenerated automatically by the nightly integrate.
 
@@ -12,7 +12,7 @@ Areas upstream does not ship for this hardware are what this distribution exists
 |---|---|
 | general fixes | 45 |
 | spec-decode fixes | 16 |
-| sparse attention (TRITON_MLA_SPARSE) | 11 |
+| sparse attention (TRITON_MLA_SPARSE) | 12 |
 | model bring-up (GLM5Next / Qwen4Exp / DSV41) | 10 |
 | KV-cache / offload fixes | 8 |
 | fork delta (squash: spec-decode fixes + KV-cache / offload fixes) | 3 |
@@ -25,6 +25,7 @@ Areas upstream does not ship for this hardware are what this distribution exists
 
 <details><summary>Full commit list</summary>
 
+- fix: qsa_indexer lazy-init annotations + import order; ground the repro (e8b2849fb3)
 - fix: break qsa_indexer circular import - defer the qsa dequant helpers (cee35ffaf5)
 - [Bugfix] Bound the deferred KV-lookup defer so requests cannot park forever (b060e944ff)
 - fix: allocate_new_blocks fall-through — run the allocation body after the over-allocation guard (9098e7bb12)
