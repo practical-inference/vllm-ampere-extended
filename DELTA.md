@@ -1,16 +1,16 @@
 <!-- markdownlint-disable MD060 -->
 # Delta vs upstream vLLM
 
-`main` = upstream `main` (nightly merge) + the commits below: 101 source commits (85 files changed, 7020 insertions(+), 529 deletions(-)).
+`main` = upstream `main` (nightly merge) + the commits below: 102 source commits (85 files changed, 7020 insertions(+), 529 deletions(-)).
 
 Diff base: upstream commit `185893da3e` — the tip this tree last merged from origin. Reproduce at this commit with:
-`git log --no-merges 185893da3e..d38dc775a7 -- vllm/ csrc/` and `git diff --stat 185893da3e..d38dc775a7 -- vllm/ csrc/`.
+`git log --no-merges 185893da3e..b645a9d212 -- vllm/ csrc/` and `git diff --stat 185893da3e..b645a9d212 -- vllm/ csrc/`.
 
 Areas upstream does not ship for this hardware are what this distribution exists to carry; general fixes are contributed upstream first (see README). Regenerated automatically by the nightly integrate.
 
 | Area | Commits |
 |---|---|
-| general fixes | 46 |
+| general fixes | 47 |
 | spec-decode fixes | 16 |
 | sparse attention (TRITON_MLA_SPARSE) | 12 |
 | model bring-up (GLM5Next / Qwen4Exp / DSV41) | 10 |
@@ -25,6 +25,7 @@ Areas upstream does not ship for this hardware are what this distribution exists
 
 <details><summary>Full commit list</summary>
 
+- fix: distinct name for the merged system content (mypy no-redef) (b645a9d212)
 - fix: coalesce system messages into one leading message before templating (df2f170bde)
 - fix: qsa_indexer lazy-init annotations + import order; ground the repro (e8b2849fb3)
 - fix: break qsa_indexer circular import - defer the qsa dequant helpers (cee35ffaf5)
