@@ -709,6 +709,62 @@ def parse_chat_message_content(
     return result
 
 
+def _merge_system_messages(
+    messages: list[ChatCompletionMessageParam],
+) -> list[ChatCompletionMessageParam]:
+    """Coalesce all system messages into one leading system message.
+
+    Some clients (e.g. opencode sends its system prompt as an array and
+    lowers it to one system message per part) or gateway translations emit
+    multiple system messages, or a system message after other roles. Strict
+    chat templates (Qwen3-family) raise "System message must be at the
+    beginning" on any system message that is not the first, turning the
+    whole request into a 400. Merge the content of every system message, in
+    order, into a single leading system message; non-system messages keep
+    their relative order.
+    """
+    system_parts: list[Any] = []
+    rest: list[ChatCompletionMessageParam] = []
+    saw_system = False
+    for msg in messages:
+        if msg.get("role") == "system":
+            saw_system = True
+            content = msg.get("content")
+            if content is None:
+                continue
+            if isinstance(content, str):
+                if content:
+                    system_parts.append(content)
+            elif isinstance(content, list) and content:
+                system_parts.extend(content)
+        else:
+            rest.append(msg)
+    if not saw_system:
+        return rest
+    if not system_parts:
+        # preserve a lone (or all-empty) system message as an empty one
+        return [
+            cast(ChatCompletionMessageParam, {"role": "system", "content": ""}),
+            *rest,
+        ]
+    merged: list[Any] = []
+    for part in system_parts:
+        if isinstance(part, str) and merged and isinstance(merged[-1], str):
+            merged[-1] = merged[-1] + "\n\n" + part
+        else:
+            merged.append(part)
+    if len(merged) == 1 and isinstance(merged[0], str):
+        content: Any = merged[0]
+    elif all(isinstance(part, str) for part in merged):
+        content = "\n\n".join(merged)
+    else:
+        content = merged
+    system_msg = cast(
+        ChatCompletionMessageParam, {"role": "system", "content": content}
+    )
+    return [system_msg, *rest]
+
+
 def _postprocess_messages(messages: list[ConversationMessage]) -> None:
     # per the Transformers docs & maintainers, tool call arguments in
     # assistant-role messages with tool_calls need to be dicts not JSON str -
@@ -796,6 +852,7 @@ def parse_chat_messages(
     MultiModalDataDict | None,
     MultiModalUUIDDict | None,
 ]:
+    messages = _merge_system_messages(messages)
     conversation: list[ConversationMessage] = []
     mm_tracker = MultiModalItemTracker(
         model_config,
@@ -837,6 +894,7 @@ async def parse_chat_messages_async(
     MultiModalDataDict | None,
     MultiModalUUIDDict | None,
 ]:
+    messages = _merge_system_messages(messages)
     conversation: list[ConversationMessage] = []
     mm_tracker = AsyncMultiModalItemTracker(
         model_config,

@@ -148,3 +148,53 @@ def test_parse_chat_messages_include_thinking_chunk(mistral_model_config):
     ]
 
     assert conversation_with_thinking == expected_conversation
+
+
+def test_merge_system_messages_coalesces():
+    # Clients (e.g. opencode sends its system prompt as an array and lowers
+    # it to one message per part) can emit multiple system messages, or a
+    # system message after other roles. Strict templates (Qwen3-family)
+    # raise "System message must be at the beginning" on any non-first
+    # system message, so the whole request 400s.
+    from vllm.renderers.chat_utils.chat_message import _merge_system_messages
+
+    # multiple leading system messages -> one, joined in order
+    assert _merge_system_messages(
+        [
+            {"role": "system", "content": "a"},
+            {"role": "system", "content": "b"},
+            {"role": "user", "content": "hi"},
+        ]
+    ) == [
+        {"role": "system", "content": "a\n\nb"},
+        {"role": "user", "content": "hi"},
+    ]
+
+    # system message mid-conversation -> hoisted to the front
+    assert _merge_system_messages(
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "system", "content": "b"},
+            {"role": "user", "content": "x"},
+        ]
+    ) == [
+        {"role": "system", "content": "b"},
+        {"role": "user", "content": "hi"},
+        {"role": "user", "content": "x"},
+    ]
+
+    # no system messages -> untouched
+    assert _merge_system_messages([{"role": "user", "content": "hi"}]) == [
+        {"role": "user", "content": "hi"}
+    ]
+
+    # empty system message is preserved as an empty one (upstream contract)
+    assert _merge_system_messages(
+        [
+            {"role": "system", "content": ""},
+            {"role": "user", "content": "hi"},
+        ]
+    ) == [
+        {"role": "system", "content": ""},
+        {"role": "user", "content": "hi"},
+    ]
