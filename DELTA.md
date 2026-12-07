@@ -1,10 +1,10 @@
 <!-- markdownlint-disable MD060 -->
 # Delta vs upstream vLLM
 
-`main` = upstream `main` (nightly merge) + the commits below: 97 source commits (82 files changed, 6884 insertions(+), 527 deletions(-)).
+`main` = upstream `main` (nightly merge) + the commits below: 98 source commits (84 files changed, 6940 insertions(+), 529 deletions(-)).
 
-Diff base: upstream commit `c1c04896c1` — the tip this tree last merged from origin. Reproduce at this commit with:
-`git log --no-merges c1c04896c1..9098e7bb12 -- vllm/ csrc/` and `git diff --stat c1c04896c1..9098e7bb12 -- vllm/ csrc/`.
+Diff base: upstream commit `a43016526d` — the tip this tree last merged from origin. Reproduce at this commit with:
+`git log --no-merges a43016526d..a6a9f99838 -- vllm/ csrc/` and `git diff --stat a43016526d..a6a9f99838 -- vllm/ csrc/`.
 
 Areas upstream does not ship for this hardware are what this distribution exists to carry; general fixes are contributed upstream first (see README). Regenerated automatically by the nightly integrate.
 
@@ -14,7 +14,7 @@ Areas upstream does not ship for this hardware are what this distribution exists
 | spec-decode fixes | 16 |
 | sparse attention (TRITON_MLA_SPARSE) | 10 |
 | model bring-up (GLM5Next / Qwen4Exp / DSV41) | 10 |
-| KV-cache / offload fixes | 7 |
+| KV-cache / offload fixes | 8 |
 | fork delta (squash: spec-decode fixes + KV-cache / offload fixes) | 3 |
 | fork delta (squash: sparse attention (TRITON_MLA_SPARSE) + model bring-up (GLM5Next / Qwen4Exp / DSV41)) | 1 |
 | fork delta (squash: model bring-up (GLM5Next / Qwen4Exp / DSV41) + spec-decode fixes + KV-cache / offload fixes) | 1 |
@@ -25,6 +25,7 @@ Areas upstream does not ship for this hardware are what this distribution exists
 
 <details><summary>Full commit list</summary>
 
+- [Bugfix] Bound the deferred KV-lookup defer so requests cannot park forever (b060e944ff)
 - fix: allocate_new_blocks fall-through — run the allocation body after the over-allocation guard (9098e7bb12)
 - fix: restore fork allocate guard + fork mid-block semantics post-merge (9e9b84e374)
 - fix: CUDA fp8_ds_mla boot died on the XPU sparse-MLA quantized-KV guard (3f4849de9b)
