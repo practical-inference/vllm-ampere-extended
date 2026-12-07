@@ -8,10 +8,6 @@ import vllm.envs as envs
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     TritonWarmupTensor,
 )
-from vllm.models.qwen4_exp.nvidia.ops.qsa import (
-    _maybe_dequant,
-    _needs_fp8_byte_arm,
-)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer_topk_varlen_gvr2
@@ -19,6 +15,20 @@ from vllm.utils.math_utils import round_up
 
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
 _DECODE_BLOCK_N = 64
+
+
+def _ensure_qsa_dequant_helpers() -> None:
+    # Deferred import: qsa.py (and qsa_fp8.py via it) import this module at
+    # top level, so a top-level import of qsa here closes a circular import.
+    # The triton kernels below resolve _maybe_dequant from module globals at
+    # launch — every launch path runs through a wrapper that calls this
+    # first, so the globals exist by the time the kernel compiles.
+    global _maybe_dequant, _needs_fp8_byte_arm
+    if "_maybe_dequant" not in globals():
+        from vllm.models.qwen4_exp.nvidia.ops.qsa import (
+            _maybe_dequant,
+            _needs_fp8_byte_arm,
+        )
 
 
 @triton.jit
@@ -345,6 +355,7 @@ def warmup_qsa_mqa_paged_decode(
     max_num_batched_tokens: int,
 ) -> tuple[tuple[int, int], ...]:
     """Compile every reachable decode specialization without launching it."""
+    _ensure_qsa_dequant_helpers()
     page_size = k_cache.shape[1]
     page_table_width = page_table.shape[1]
     columns = page_table_width * page_size
@@ -424,6 +435,7 @@ def _prefill_logits(
     query_offset: int,
     num_queries: int,
 ) -> torch.Tensor:
+    _ensure_qsa_dequant_helpers()
     assert query_start_loc.shape == (page_table.shape[0] + 1,)
     assert visible_blocks.shape == (q.shape[0],)
     assert 0 <= query_offset <= query_offset + num_queries <= q.shape[0]
@@ -664,6 +676,7 @@ def qsa_select_paged_decode(
         topk_backend: One of QSA_TOPK_BACKENDS.
 
     """
+    _ensure_qsa_dequant_helpers()
     assert token_topk % compress_ratio == 0
     assert block_indices.shape == (q.shape[0], token_topk // compress_ratio)
     assert decode_query_len > 0 and q.shape[0] % decode_query_len == 0
@@ -757,6 +770,7 @@ def qsa_select_paged_prefill(
         topk_backend: One of QSA_TOPK_BACKENDS.
 
     """
+    _ensure_qsa_dequant_helpers()
     assert token_topk % compress_ratio == 0
     assert block_indices.shape == (q.shape[0], token_topk // compress_ratio)
     assert q.dtype == k_cache.dtype, "Q and the compressed K cache must match"
