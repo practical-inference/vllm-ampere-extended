@@ -1,16 +1,16 @@
 <!-- markdownlint-disable MD060 -->
 # Delta vs upstream vLLM
 
-`main` = upstream `main` (nightly merge) + the commits below: 100 source commits (84 files changed, 6962 insertions(+), 529 deletions(-)).
+`main` = upstream `main` (nightly merge) + the commits below: 101 source commits (85 files changed, 7020 insertions(+), 529 deletions(-)).
 
-Diff base: upstream commit `df69cd9332` — the tip this tree last merged from origin. Reproduce at this commit with:
-`git log --no-merges df69cd9332..b64d368583 -- vllm/ csrc/` and `git diff --stat df69cd9332..b64d368583 -- vllm/ csrc/`.
+Diff base: upstream commit `185893da3e` — the tip this tree last merged from origin. Reproduce at this commit with:
+`git log --no-merges 185893da3e..d38dc775a7 -- vllm/ csrc/` and `git diff --stat 185893da3e..d38dc775a7 -- vllm/ csrc/`.
 
 Areas upstream does not ship for this hardware are what this distribution exists to carry; general fixes are contributed upstream first (see README). Regenerated automatically by the nightly integrate.
 
 | Area | Commits |
 |---|---|
-| general fixes | 45 |
+| general fixes | 46 |
 | spec-decode fixes | 16 |
 | sparse attention (TRITON_MLA_SPARSE) | 12 |
 | model bring-up (GLM5Next / Qwen4Exp / DSV41) | 10 |
@@ -25,6 +25,7 @@ Areas upstream does not ship for this hardware are what this distribution exists
 
 <details><summary>Full commit list</summary>
 
+- fix: coalesce system messages into one leading message before templating (df2f170bde)
 - fix: qsa_indexer lazy-init annotations + import order; ground the repro (e8b2849fb3)
 - fix: break qsa_indexer circular import - defer the qsa dequant helpers (cee35ffaf5)
 - [Bugfix] Bound the deferred KV-lookup defer so requests cannot park forever (b060e944ff)
