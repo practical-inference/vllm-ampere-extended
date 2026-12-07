@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton kernels for Qwen4Exp QSA index selection."""
 
+from typing import Any
+
 import torch
 
 import vllm.envs as envs
@@ -15,6 +17,12 @@ from vllm.utils.math_utils import round_up
 
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
 _DECODE_BLOCK_N = 64
+
+# Lazily bound by _ensure_qsa_dequant_helpers() (circular-import break:
+# qsa.py imports this module top-level). Triton kernels resolve these at
+# launch; every launch path calls the initializer first.
+_maybe_dequant: Any
+_needs_fp8_byte_arm: Any
 
 
 def _ensure_qsa_dequant_helpers() -> None:
