@@ -754,13 +754,13 @@ def _merge_system_messages(
         else:
             merged.append(part)
     if len(merged) == 1 and isinstance(merged[0], str):
-        content: Any = merged[0]
+        merged_content: Any = merged[0]
     elif all(isinstance(part, str) for part in merged):
-        content = "\n\n".join(merged)
+        merged_content = "\n\n".join(merged)
     else:
-        content = merged
+        merged_content = merged
     system_msg = cast(
-        ChatCompletionMessageParam, {"role": "system", "content": content}
+        ChatCompletionMessageParam, {"role": "system", "content": merged_content}
     )
     return [system_msg, *rest]
 
